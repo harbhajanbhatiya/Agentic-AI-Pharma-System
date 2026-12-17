@@ -1,4 +1,5 @@
 DECISION_EXPLANATIONS = {
+    "CLEARED_FOR_NEXT_CHECK": "The recorded policy permits the next validation step.",
 
     "AVAILABLE": (
         "The inventory check confirmed that the "

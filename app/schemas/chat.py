@@ -1,3 +1,4 @@
+from app.schemas.inventory import InventoryCandidate
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -30,7 +31,13 @@ class ChatAction(BaseModel):
         gt=0
     )
 
+class ChatCandidate(InventoryCandidate):
+    select_command: str
+
+
 class ChatResponse(BaseModel):
+    candidates: list[ChatCandidate] = Field(default_factory=list)
+
     response: str
 
     intent: str | None = None

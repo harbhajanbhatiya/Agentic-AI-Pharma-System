@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ role|title }} {{ 'registration' if register else 'login' }} | PharmAgent</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <link rel="stylesheet" href="/static/css/auth.css">
+</head>
+<body>
+  <div class="auth-page">
+    <aside class="auth-aside admin"><div><h2>PharmAgent</h2><p>{{ role|title }} portal</p></div></aside>
+    <main class="auth-main">
+      <div class="auth-card">
+        <a href="/">PharmAgent home</a>
+        <h1>{{ role|title }} {{ 'registration' if register else 'login' }}</h1>
+        {% if register %}
+        <p>{{ 'Use an invitation issued to your email address by an existing administrator.' if role == 'admin' else 'An administrator must review your registration before you can sign in.' }}</p>
+        {% endif %}
+        <form id="staff-auth" data-endpoint="/{{ role }}/auth/{{ 'register' if register else 'login' }}">
+          {% if register %}
+          <div class="field"><label for="name">Full name</label><input id="name" name="full_name" autocomplete="name" required maxlength="120"></div>
+          <div class="field"><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="email" required></div>
+          {% if role == 'admin' %}
+          <div class="field"><label for="username">Username</label><input id="username" name="username" pattern="[A-Za-z][A-Za-z0-9_.\-]{2,31}" autocomplete="username" required></div>
+          <div class="field"><label for="invitation">Invitation code</label><input id="invitation" name="invitation" autocomplete="off" required maxlength="128"></div>
+          {% else %}
+          <div class="field"><label for="phone">Phone number</label><input id="phone" name="phone" type="tel" autocomplete="tel" required maxlength="24"></div>
+          <div class="field"><label for="licence">Licence number</label><input id="licence" name="licence_number" required maxlength="80"></div>
+          <div class="field"><label for="qualification">Qualification</label><input id="qualification" name="qualification" required maxlength="200"></div>
+          {% endif %}
+          <div class="field"><label for="password">Password (at least 12 characters)</label><input id="password" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="128"></div>
+          <div class="field"><label for="confirmation">Confirm password</label><input id="confirmation" name="confirm_password" type="password" autocomplete="new-password" required></div>
+          {% else %}
+          <div class="field"><label for="identifier">{{ 'Email or username' if role == 'admin' else 'Email' }}</label><input id="identifier" name="identifier" type="{{ 'text' if role == 'admin' else 'email' }}" autocomplete="username" required></div>
+          <div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required></div>
+          {% endif %}
+          <button type="submit" class="btn btn-primary">{{ 'Register' if register else 'Sign in' }}</button>
+          <p id="staff-message" role="status" aria-live="polite"></p>
+        </form>
+        <a href="/{{ role }}/{{ 'login' if register else 'register' }}">{{ 'Sign in' if register else 'Register' }}</a>
+      </div>
+    </main>
+  </div>
+  <script src="/static/js/staff-auth.js" defer></script>
+</body>
+</html>

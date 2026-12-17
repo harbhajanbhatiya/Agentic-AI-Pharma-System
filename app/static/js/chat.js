@@ -4,6 +4,44 @@ const Assistant = {
 
   busy: false,
 
+  async reset(channel) {
+    const response = await fetch(`/api/chat/reset?channel=${channel}`, {
+      method: "POST",
+      credentials: "same-origin"
+    });
+    if (!response.ok) throw new Error("Could not reset the conversation. Try again after signing in.");
+  },
+
+  bindReplies(log, isBusy, send) {
+    log.addEventListener("click", (event) => {
+      const stockAlert = event.target.closest("button[data-stock-alert]");
+      if (stockAlert && !stockAlert.disabled) {
+        stockAlert.disabled = true;
+        fetch(`/user/api/stock-alerts/${encodeURIComponent(stockAlert.dataset.stockAlert)}`, {method: "POST"})
+          .then(async response => {
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.detail || "Could not save the stock alert.");
+            stockAlert.textContent = "Stock alert saved";
+          }).catch(error => {
+            stockAlert.disabled = false;
+            Toast.show(error.message, "error");
+          });
+        return;
+      }
+      const button = event.target.closest("button[data-agent-reply]");
+      const message = button?.closest(".msg");
+      if (!message || message !== log.lastElementChild || button.disabled || isBusy()) {
+        return;
+      }
+
+      const group = button.closest(".agent-options, [data-agent-options]") || message;
+      group.querySelectorAll("button[data-agent-reply]").forEach((option) => {
+        option.disabled = true;
+      });
+      send(button.dataset.agentReply, button.dataset.agentLabel);
+    });
+  },
+
   async respond(text, opts = {}) {
 
     const message = String(text || "").trim();
@@ -79,6 +117,30 @@ const Assistant = {
         "I couldn't process your request.";
 
       let html = `<p style="white-space:pre-wrap">${esc(answer)}</p>`;
+
+      const candidates = data.candidates || [];
+      if (candidates.length) html += '<div data-agent-options>';
+      for (const candidate of candidates) {
+        const stock = candidate.stock_quantity == null ? null : candidate.stock_quantity > 0 ? "In stock" : "Out of stock";
+        const prescription = {TRUE: "Prescription required", FALSE: "Prescription not required", UNKNOWN: "Policy needs pharmacist review"}[candidate.prescription_status];
+        const labels = [
+          candidate.brand_name, candidate.generic_name, candidate.strength, candidate.dosage_form, candidate.package_size,
+          candidate.price_inr == null ? null : `₹${Number(candidate.price_inr).toFixed(2)}`,
+          stock, prescription,
+          candidate.is_simulated_policy ? "Simulated classification" : null,
+          candidate.match_method === "FUZZY" ? "Similar spelling. Confirm the exact product." : null,
+        ].filter(Boolean);
+        html += `<div class="card"><strong>${esc(candidate.product_name)}</strong>
+          <p>${esc(labels.join(" · "))}</p>
+          <button type="button" class="btn btn-outline btn-sm" data-agent-reply="${esc(candidate.select_command)}"
+            data-agent-label="${esc(`Select ${candidate.product_name}`)}"
+            ${candidate.stock_quantity === 0 ? "disabled" : ""}>Select</button>
+          ${candidate.stock_quantity === 0 ? `<button type="button" class="btn btn-outline btn-sm"
+            data-stock-alert="${esc(candidate.product_id)}">Notify me when in stock</button>` : ""}
+          </div>`;
+      }
+
+      if (candidates.length) html += "</div>";
 
       const answerLower = answer.toLowerCase();
 
@@ -450,7 +512,7 @@ App.page('chat', () => {
         }
     }
 
-    async function send(text) {
+    async function send(text, label) {
 
         text = String(text || "").trim();
 
@@ -462,7 +524,7 @@ App.page('chat', () => {
         sendBtn.disabled = true;
         input.value = '';
 
-        addMsg('user', '', text);
+        addMsg('user', '', label || text);
 
         const typing = addMsg('bot', `
             <div class="typing"
@@ -511,28 +573,7 @@ App.page('chat', () => {
 
     const suggestions = $('#suggestions');
 
-    log.addEventListener('click', (event) => {
-
-        const button = event.target.closest(
-            '[data-agent-reply]'
-        );
-
-        if (!button || busy) {
-            return;
-        }
-
-        if (button.closest('.msg') !== log.lastElementChild) {
-            return;
-        }
-
-        button.closest('.agent-options')
-            .querySelectorAll('button')
-            .forEach(btn => {
-                btn.disabled = true;
-            });
-
-        send(button.dataset.agentReply);
-    });
+    Assistant.bindReplies(log, () => busy, send);
 
     if (suggestions) {
 
@@ -571,14 +612,18 @@ App.page('chat', () => {
                 icon: 'fa-eraser'
             });
 
-            if (confirmed) {
-
+            if (!confirmed || busy) return;
+            busy = true;
+            sendBtn.disabled = true;
+            try {
+                await Assistant.reset("chat");
                 welcome();
-
-                Toast.show(
-                    'Chat display cleared.',
-                    'info'
-                );
+                Toast.show("Chat reset.", "info");
+            } catch (error) {
+                Toast.show(error.message, "error");
+            } finally {
+                busy = false;
+                sendBtn.disabled = false;
             }
         });
     }

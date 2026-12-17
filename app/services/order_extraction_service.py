@@ -1,3 +1,4 @@
+from app.services.medicine_recognition_service import normalize_spoken_strength
 import re
 
 from app.schemas.order import MedicineItem, OrderExtraction
@@ -326,6 +327,7 @@ def extract_simple_medicine_order(
         return None
 
     body = text[prefix.end():].strip()
+    body = normalize_spoken_strength(re.sub(r"^some\s+", "", body, flags=re.IGNORECASE))
 
         # Normalize spoken strength units.
     body = re.sub(
@@ -391,7 +393,7 @@ def extract_simple_medicine_order(
         r"(?P<medicine>[A-Za-z][A-Za-z0-9-]*)"
         r"(?:\s+(?P<dosage>\d+(?:\.\d+)?\s*"
         r"(?:mcg|mg|ml|g)))?"
-        r"(?:\s+(?P<unit>tablets?|capsules?))?",
+        r"(?:\s+(?P<unit>tablets?|capsules?|syrup|suspension|injections?|cream|ointment|drops))?",
         re.IGNORECASE
     )
 
@@ -427,3 +429,24 @@ def extract_simple_medicine_order(
         needs_clarification=False,
         clarification_question=None
     )
+
+
+
+def extract_catalogue_batch(text: str) -> OrderExtraction | None:
+    normalized = re.sub(r"\s+", " ", text).strip()
+    prefix = ORDER_PREFIX.match(normalized)
+    if not prefix or "?" in normalized or UNSAFE_PATTERN.search(normalized):
+        return None
+    parts = re.split(
+        rf"\s*,?\s+(?:and|plus)\s+|,\s*(?={NUMBER_PATTERN}\s+)",
+        normalized[prefix.end():], flags=re.IGNORECASE,
+    )
+    if not 2 <= len(parts) <= 10:
+        return None
+    items = []
+    for part in parts:
+        parsed = extract_simple_medicine_order("add " + part.strip())
+        if not parsed or parsed.items[0].quantity is None:
+            return None
+        items.append(parsed.items[0])
+    return OrderExtraction(items=items, needs_clarification=False, clarification_question=None)

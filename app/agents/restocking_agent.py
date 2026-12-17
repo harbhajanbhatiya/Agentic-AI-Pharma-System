@@ -1,3 +1,4 @@
+from app.services.inventory_batch_service import batches_available
 from contextlib import closing
 
 from app.config import INVENTORY_MODE
@@ -30,8 +31,12 @@ class RestockingAgent:
             with conn:
 
                 conn.execute("BEGIN IMMEDIATE")
+                exclude_batches = (
+                    "AND NOT EXISTS (SELECT 1 FROM inventory_batches b WHERE b.product_id = f.product_id)"
+                    if batches_available(conn) else ""
+                )
 
-                conn.execute("""
+                conn.execute(f"""
                     UPDATE restock_proposals
 
                     SET
@@ -90,7 +95,7 @@ class RestockingAgent:
                       )
                 """)
 
-                candidates = conn.execute("""
+                candidates = conn.execute(f"""
                     SELECT f.*
 
                     FROM inventory_forecasts f
@@ -102,6 +107,7 @@ class RestockingAgent:
                         ON m.product_id = f.product_id
 
                     WHERE m.is_active = 1
+                      {exclude_batches}
 
                       AND f.inventory_source = 'SIMULATED'
 

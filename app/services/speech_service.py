@@ -1,3 +1,8 @@
+import logging
+import os
+from app.services.order_extraction_service import extract_simple_medicine_order, extract_catalogue_batch
+from app.services.medicine_recognition_service import recognize_medicine
+from app.services.inventory_service import catalogue_prompt_terms
 from pathlib import Path
 from threading import Lock, Timer
 import gc
@@ -33,6 +38,22 @@ _idle_timer = None
 _idle_generation = 0
 
 MODEL_IDLE_TIMEOUT = 180
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
+BEAM = int(os.getenv("WHISPER_BEAM_SIZE", "3"))
+if WHISPER_MODEL not in {"base", "small"} or not 1 <= BEAM <= 5:
+    raise ValueError("Invalid Whisper model or beam size.")
+logger = logging.getLogger(__name__)
+
+
+
+def vocabulary_prompt(language):
+    override = os.getenv(f"WHISPER_PROMPT_{language.upper()}")
+    if override is not None:
+        return override[:300] or None
+    if language != "en":
+        return None
+    terms = ", ".join(catalogue_prompt_terms())
+    return ("Pharmacy shopping. Medicine, milligrams, tablets, capsules, cart, checkout. " + terms)[:300]
 
 
 def release_idle_model(generation):
@@ -88,7 +109,7 @@ def get_speech_model():
     if _model is None:
 
         _model = WhisperModel(
-            "base",
+            WHISPER_MODEL,
             device="cpu",
             compute_type="int8",
             cpu_threads=2,
@@ -189,68 +210,46 @@ def transcribe_audio(
 
         duration = len(audio) / 16000
 
-        print("\n===== AUDIO DIAGNOSTICS =====")
-        print("Duration:", round(duration, 2))
-        print("Samples:", len(audio))
-        print("Peak volume:", float(np.max(np.abs(audio))))
-        print("RMS volume:", float(np.sqrt(np.mean(audio ** 2))))
-        print("=============================\n")
+        if float(np.max(np.abs(audio))) < 0.001:
+            return {"text": "", "language": language, "duration": round(duration, 2),
+                    "segments": [], "medicine_suggestions": []}
 
         model = get_speech_model()
 
-        segments, info = model.transcribe(
-            audio,
-            language=language,
-            task="transcribe",
-            beam_size=3,
-            vad_filter=True,
-            vad_parameters={
-                "min_silence_duration_ms": 500,
-                "speech_pad_ms": 400
-            },
-            condition_on_previous_text=False,
-            temperature=0.0,
-            initial_prompt=(
-                "Pharmacy shopping conversation. "
-                "Medicine names include Paracetamol, Dolo, "
-                "Crocin, Cetirizine, Azithromycin, "
-                "Amoxicillin, Ibuprofen, Pantoprazole, "
-                "Metformin, Aqualibra and DEMO Paracetamol. "
-                "Medicine strengths include 250 mg, 500 mg "
-                "and 650 mg. Tablets, capsules, strips, "
-                "prescription, quantity, cart and checkout. "
-                "Common shopping commands include show my cart, "
-                "view my cart, add medicines, remove medicines, "
-                "continue shopping, checkout later, retry checkout, "
-                "proceed to checkout and confirm payment."
-            ) if language == "en" else None,
-        )
-
-        text = " ".join(
-            segment.text.strip()
-            for segment in segments
-        ).strip()
-
+        try:
+            segments, info = model.transcribe(
+                audio,
+                language=language,
+                task="transcribe",
+                beam_size=BEAM,
+                vad_filter=True,
+                vad_parameters={
+                    "min_silence_duration_ms": 500,
+                    "speech_pad_ms": 400
+                },
+                condition_on_previous_text=False,
+                temperature=0.0,
+                initial_prompt=vocabulary_prompt(language),
+            )
+            details = [
+                {"text": segment.text.strip(), "start": segment.start, "end": segment.end,
+                 "avg_logprob": segment.avg_logprob, "no_speech_prob": segment.no_speech_prob}
+                for segment in segments if segment.text.strip()
+            ]
+        finally:
+            schedule_model_release()
         elapsed = perf_counter() - started
 
-        real_time_factor = (
-            elapsed / duration
-            if duration > 0
-            else 0
-        )
-
-        print(
-            f"[PERFORMANCE] Whisper: "
-            f"{elapsed:.2f} seconds | "
-            f"Audio: {duration:.2f} seconds | "
-            f"Queue: {queue_time:.2f} seconds | "
-            f"RTF: {real_time_factor:.2f}"
-        )
-
-        schedule_model_release()
-
-        return {
-            "text": text,
-            "language": info.language,
-            "duration": round(duration, 2)
-        }
+    text = " ".join(segment["text"] for segment in details)
+    from app.services.language_service import normalize_multilingual_command
+    command = normalize_multilingual_command(text)
+    order = extract_catalogue_batch(command) or extract_simple_medicine_order(command)
+    suggestions = [
+        recognize_medicine(" ".join(filter(None, (item.medicine, item.dosage, item.unit))))
+        for item in order.items[:10]
+    ] if order else []
+    logger.info("Whisper model=%s language=%s elapsed=%.2fs duration=%.2fs queue=%.2fs",
+                WHISPER_MODEL, language, elapsed, duration, queue_time)
+    return {"text": text, "language": info.language, "duration": round(duration, 2),
+            "segments": details, "processing_seconds": round(elapsed, 2),
+            "medicine_suggestions": suggestions}

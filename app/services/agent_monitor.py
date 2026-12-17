@@ -1,4 +1,5 @@
 from functools import wraps
+from app.services.agent_trace_service import enter_span, exit_span
 from time import perf_counter
 import logging
 
@@ -59,6 +60,8 @@ def resolve_outcome(agent_name, result):
         return "REVIEW_REQUIRED", "UNKNOWN", {}
 
 
+    if agent_name == "InventoryAgent" and hasattr(result, "status"):
+        result = {"decision": result.status}
     if not isinstance(result, dict):
 
         return "REVIEW_REQUIRED", "UNKNOWN", {}
@@ -222,51 +225,33 @@ def monitor_agent(agent_name, action="RUN_CYCLE"):
 
                     return function(*args, **kwargs)
 
+            span, token = enter_span()
+            execution_id = span[0]
             try:
-
-                result = function(*args, **kwargs)
-
-            except Exception:
-
-                safe_record(
-                    agent_name=agent_name,
-                    action=action,
-                    status="FAILED",
-                    decision="FAILED",
-                    duration_ms=int(
-                        (perf_counter() - started) * 1000
+                try:
+                    result = function(*args, **kwargs)
+                except Exception:
+                    safe_record(
+                        execution_id=execution_id, agent_name=agent_name, action=action,
+                        status="FAILED", decision="FAILED",
+                        duration_ms=int((perf_counter() - started) * 1000),
                     )
-                )
+                    raise
 
-                raise
+                try:
+                    status, decision, metadata = resolve_outcome(agent_name, result)
+                    safe_record(
+                        execution_id=execution_id, agent_name=agent_name, action=action,
+                        status=status, decision=decision,
+                        duration_ms=int((perf_counter() - started) * 1000),
+                        metadata=metadata,
+                    )
+                except Exception as error:
+                    logger.warning("Monitoring failed: %s", type(error).__name__)
 
-            try:
-
-                duration = int(
-                    (perf_counter() - started) * 1000
-                )
-
-                status, decision, metadata = (
-                    resolve_outcome(agent_name, result)
-                )
-
-                safe_record(
-                    agent_name=agent_name,
-                    action=action,
-                    status=status,
-                    decision=decision,
-                    duration_ms=duration,
-                    metadata=metadata
-                )
-
-            except Exception as error:
-
-                logger.warning(
-                    "Monitoring failed: %s",
-                    type(error).__name__
-                )
-
-            return result
+                return result
+            finally:
+                exit_span(token)
 
         return wrapper
 

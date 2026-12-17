@@ -16,7 +16,7 @@ async function apiRequest(url, options = {}) {
     });
 
     if (response.status === 401) {
-        window.location.href = "/user/login";
+        window.location.href = "/pharmacist/login";
         throw new Error("Session expired.");
     }
 
@@ -188,6 +188,9 @@ function openReview(item) {
     selectedPrescription = item;
 
     $("review-form").reset();
+    $("prescription-ocr-status").textContent = "";
+    $("prescription-ocr-text").value = "";
+    $("prescription-ocr-draft").hidden = true;
     $("review-error").textContent = "";
 
     $("review-details").textContent = [
@@ -247,6 +250,38 @@ function updateApprovalFields() {
 
 $("decision").addEventListener("change", updateApprovalFields);
 
+
+$("run-prescription-ocr").addEventListener("click", async event => {
+    const submission = selectedPrescription?.submission_id;
+    if (!submission) return;
+    const button = event.currentTarget;
+    const status = $("prescription-ocr-status");
+    button.disabled = true;
+    status.textContent = "Reading the image locally…";
+    try {
+        const response = await apiRequest(`/pharmacist/prescriptions/${submission}/ocr`, {method: "POST"});
+        if (!dialog.open || selectedPrescription?.submission_id !== submission) return;
+        $("prescription-ocr-text").value = response.lines.map(line =>
+            `${line.uncertain ? "[uncertain] " : ""}${line.text}`
+        ).join("\n");
+        $("prescription-ocr-draft").hidden = !response.lines.length;
+        const suggestions = response.lines.flatMap(line => {
+            const match = line.medicine_suggestion;
+            if (!match?.best_candidate) return [];
+            return [match.best_candidate, ...match.alternatives].map(candidate =>
+                candidate.product_name + (candidate.match_score == null ? "" : " (" + candidate.match_score + ")")
+            );
+        });
+        status.textContent = response.lines.length
+            ? "OCR draft ready. " + response.lines.filter(line => line.uncertain).length + " uncertain lines."
+              + (suggestions.length ? " Catalogue suggestions to verify: " + [...new Set(suggestions)].join(", ") : "")
+            : "OCR found no readable lines. Use the original.";
+    } catch (error) {
+        if (dialog.open && selectedPrescription?.submission_id === submission) status.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+});
 
 $("review-form").addEventListener("submit", async event => {
 
@@ -395,7 +430,7 @@ $("logout-button").addEventListener("click", async () => {
             method: "POST"
         });
 
-        window.location.replace("/user/login");
+        window.location.replace("/pharmacist/login");
 
     } catch (error) {
 
@@ -410,4 +445,10 @@ window.addEventListener("pageshow", event => {
     if (event.persisted) {
         window.location.reload();
     }
+});
+
+dialog.addEventListener("close", () => {
+    $("prescription-ocr-text").value = "";
+    $("prescription-ocr-status").textContent = "";
+    $("prescription-ocr-draft").hidden = true;
 });

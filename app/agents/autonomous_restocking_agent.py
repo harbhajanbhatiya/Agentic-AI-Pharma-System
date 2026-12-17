@@ -15,7 +15,7 @@ from app.database.migrate_inventory_automation import (
 )
 
 from app.services.restocking_service import (
-    apply_restock_proposal
+    apply_restock_proposal, automatic_restocking_enabled
 )
 
 
@@ -45,6 +45,11 @@ class AutonomousRestockingAgent:
             }
 
         with closing(get_connection()) as conn:
+            if not automatic_restocking_enabled(conn):
+                return {
+                    "agent": "AutonomousRestockingAgent", "decision": "DISABLED",
+                    "proposals_applied": 0, "units_replenished": 0,
+                }
 
             proposals = conn.execute("""
                 SELECT p.proposal_id

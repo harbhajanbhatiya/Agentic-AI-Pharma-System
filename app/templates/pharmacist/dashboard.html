@@ -165,6 +165,14 @@
             <i class="fa-solid fa-file-medical"></i>
             View Prescription Document
         </a>
+        <button type="button" id="run-prescription-ocr" class="btn btn-outline btn-sm">Read image with local OCR</button>
+        <p id="prescription-ocr-status" role="status"></p>
+        <div id="prescription-ocr-draft" hidden>
+          <label for="prescription-ocr-text">Unverified editable draft for this review</label>
+          <textarea id="prescription-ocr-text" rows="6"></textarea>
+          <p>Compare every line with the original. Edits are temporary and do not affect approval.</p>
+        </div>
+
 
         <label for="decision">Review Decision</label>
 
@@ -207,7 +215,7 @@
 
 </dialog>
 
-<script src="/static/js/pharmacist.js?v=2"></script>
+<script src="/static/js/pharmacist.js?v=4"></script>
 
 
 <script src="/static/js/staff-premium.js?v=1"></script>

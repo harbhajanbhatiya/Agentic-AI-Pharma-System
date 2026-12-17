@@ -1,3 +1,4 @@
+from app.config import OLLAMA_ENDPOINT, OLLAMA_MODEL, OLLAMA_TIMEOUT
 from typing import TypedDict
 
 from langchain_ollama import ChatOllama
@@ -19,9 +20,10 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from typing import Annotated
 from langgraph.graph.message import add_messages
 import re
-from app.services.inventory_service import check_inventory
+from app.services.inventory_service import check_inventory, check_inventory_by_product_id
 from app.services.medicine_clarification_service import (
     build_clarification_response,
+    catalogue_product_page,
     extract_strength
 )
 from app.services.agent_cart_service import (
@@ -45,6 +47,7 @@ from app.services.cart_service import get_checkout_snapshot
 from app.services.order_extraction_service import (
     extract_explicit_order,
     extract_simple_medicine_order,
+    extract_catalogue_batch,
     is_multi_item_request,
     clarification_result,
     parse_quantity,
@@ -68,7 +71,9 @@ from app.services.brand_recognition_service import (
 # LLM
 # ============================================================
 llm = ChatOllama(
-    model="llama3.2",
+    model=OLLAMA_MODEL,
+    base_url=OLLAMA_ENDPOINT,
+    client_kwargs={"timeout": OLLAMA_TIMEOUT},
     temperature=0,
     num_ctx=4096,
     num_thread=4,
@@ -81,7 +86,9 @@ llm = ChatOllama(
 # ============================================================
 
 intent_llm = ChatOllama(
-    model="llama3.2",
+    model=OLLAMA_MODEL,
+    base_url=OLLAMA_ENDPOINT,
+    client_kwargs={"timeout": OLLAMA_TIMEOUT},
     temperature=0,
     num_ctx=4096,
     num_thread=4,
@@ -91,13 +98,27 @@ intent_llm = ChatOllama(
 
 
 order_llm = ChatOllama(
-    model="llama3.2",
+    model=OLLAMA_MODEL,
+    base_url=OLLAMA_ENDPOINT,
+    client_kwargs={"timeout": OLLAMA_TIMEOUT},
     temperature=0,
     num_ctx=4096,
     num_thread=4,
     keep_alive="5m",
     num_predict=384
 ).with_structured_output(OrderExtraction)
+
+
+def invoke_chat_model(model, messages):
+    from app.services.recovery_service import ollama_circuit_open
+
+    try:
+        unavailable = ollama_circuit_open()
+    except sqlite3.Error:
+        unavailable = False
+    if unavailable:
+        raise ConnectionError("Ollama recovery is pending.")
+    return model.invoke(messages)
 
 
 # ============================================================
@@ -367,7 +388,7 @@ def classify_intent(state: ChatState):
     text = str(latest_message.content).strip()
 
 
-    simple_order = extract_explicit_order(text)
+    simple_order = extract_explicit_order(text) or extract_catalogue_batch(text)
 
     if simple_order is None:
 
@@ -439,7 +460,7 @@ def classify_intent(state: ChatState):
             )
         }
 
-    result = intent_llm.invoke([
+    result = invoke_chat_model(intent_llm, [
         SystemMessage(
             content=INTENT_SYSTEM_PROMPT
         ),
@@ -484,13 +505,12 @@ def add_unambiguous_order_to_cart(
     if not items:
         return None
 
-    # Only exact or normalized exact matches qualify
-    # for direct addition.
-
-    trusted_methods = {
-        "EXACT",
-        "NORMALIZED"
-    }
+    trusted_methods = {"EXACT", "NORMALIZED"}
+    # A verified catalogue identity is eligible when the customer's own
+    # deterministic request supplied both the strength and dosage form.
+    explicit = extract_simple_medicine_order(str(state["messages"][-1].content))
+    if explicit and len(items) == 1 and explicit.items[0].dosage and explicit.items[0].unit:
+        trusted_methods.update({"CATALOGUE_NAME", "ALIAS"})
 
     if not all(
         item.status == "AVAILABLE"
@@ -711,7 +731,8 @@ def order_handler(
 
     # First attempt deterministic extraction.
 
-    result = extract_explicit_order(latest_text)
+    catalogue_batch = extract_catalogue_batch(latest_text)
+    result = extract_explicit_order(latest_text) or catalogue_batch
 
     if result is None:
 
@@ -743,7 +764,7 @@ def order_handler(
         # Previous assistant messages are deliberately
         # excluded from new order extraction.
 
-        result = order_llm.invoke(
+        result = invoke_chat_model(order_llm,
             [
                 SystemMessage(
                     content=ORDER_SYSTEM_PROMPT
@@ -833,6 +854,22 @@ def order_handler(
 
             item = result.items[0]
 
+            if re.search(r"\bsome\s+", latest_text, re.IGNORECASE):
+                query = " ".join(filter(None, (item.medicine, item.dosage, item.unit)))
+                inventory = check_inventory(query, 1)
+                candidates = inventory.get("candidates", [])
+                if candidates:
+                    return {
+                        "pending_order": {
+                            "medicine": item.medicine, "quantity": None,
+                            "form": item.unit or "", "strength": item.dosage,
+                            "stage": "SELECT_PRODUCT", "candidates": candidates,
+                        },
+                        "response": build_clarification_response(item.medicine, candidates, group_strengths=False),
+                    }
+                if inventory["status"] == "NOT_FOUND":
+                    return {"pending_order": None, "response": inventory["message"]}
+
             return {
                 "extracted_order": result,
                 "inventory_result": None,
@@ -900,6 +937,24 @@ def order_handler(
     inventory_result = run_inventory_agent_batch(
         inventory_items
     )
+
+    if catalogue_batch is not None:
+        choices, unavailable = [], []
+        for item, inventory in zip(result.items, inventory_result.results, strict=True):
+            if inventory.status == "AMBIGUOUS":
+                candidates = [candidate.model_dump() for candidate in inventory.candidates]
+            elif inventory.status == "AVAILABLE":
+                candidates = [{
+                    "product_id": inventory.product_id, "product_name": inventory.product_name,
+                    "match_method": inventory.match_method,
+                }]
+            else:
+                unavailable.append(f"{item.medicine}: {inventory.message}")
+                continue
+            choices.append({"medicine": item.medicine, "quantity": item.quantity, "candidates": candidates})
+        if not choices:
+            return {"pending_order": None, "response": "\n".join(unavailable)}
+        return advance_catalogue_batch(choices, [], unavailable)
 
         # Handle recognized but unavailable brands.
     if (
@@ -1008,7 +1063,12 @@ def order_handler(
                 else "SELECT_PRODUCT"
             ),
             "strengths": strengths,
-            "candidates": candidates
+            "candidates": candidates,
+            "action_id": str(uuid4()),
+            "add_on_selection": (
+                len(result.items) == 1 and not original_item.unit and not original_item.dosage
+                and config["configurable"].get("source") != "voice"
+            ),
         }
 
         return {
@@ -1018,14 +1078,27 @@ def order_handler(
             "pending_order": pending,
             "response": build_clarification_response(
                 original_item.medicine,
-                candidates
+                candidates,
+                group_strengths=pending["stage"] == "SELECT_STRENGTH",
             )
         }
 
 
 
 
-        # Confirm single-product matches that are not exact.
+    # Direct cart addition for unambiguous orders.
+
+    direct_result = add_unambiguous_order_to_cart(
+        state=state,
+        config=config,
+        extracted_order=result,
+        inventory_result=inventory_result
+    )
+
+    if direct_result is not None:
+        return direct_result
+
+    # Confirm a single catalogue candidate without all the explicit details.
 
     if (
         len(result.items) == 1
@@ -1042,6 +1115,7 @@ def order_handler(
             and item.match_method in {
                 "PARTIAL",
                 "ALIAS",
+                "CATALOGUE_NAME",
                 "FUZZY"
             }
         ):
@@ -1069,19 +1143,6 @@ def order_handler(
                     "to add to your cart? (yes/no)"
                 )
             }
-
-
-    # Direct cart addition for unambiguous orders.
-
-    direct_result = add_unambiguous_order_to_cart(
-        state=state,
-        config=config,
-        extracted_order=result,
-        inventory_result=inventory_result
-    )
-
-    if direct_result is not None:
-        return direct_result
 
 
     approved_items = 0
@@ -1536,6 +1597,79 @@ def build_checkout_response(
     }
 
 
+def advance_catalogue_batch(remaining, confirmed, unavailable):
+    confirmed = list(confirmed)
+    while remaining:
+        choice, *remaining = remaining
+        candidates = choice["candidates"]
+        if len(candidates) == 1 and candidates[0]["match_method"] != "FUZZY":
+            product = candidates[0]
+            confirmed.append({
+                "product_id": product["product_id"], "product_name": product["product_name"],
+                "quantity": choice["quantity"], "action_id": str(uuid4()),
+            })
+        else:
+            return {
+                "pending_order": {
+                    **choice, "stage": "SELECT_PRODUCT",
+                    "remaining_batch": remaining, "confirmed_batch": confirmed,
+                    "unavailable_batch": unavailable,
+                },
+                "response": build_clarification_response(choice["medicine"], candidates, group_strengths=False),
+            }
+    return {
+        "pending_order": {
+            "stage": "CONFIRM_VOICE_ORDER", "medicine": confirmed[0]["product_name"],
+            "quantity": confirmed[0]["quantity"], "items": confirmed,
+        },
+        "response": "Please confirm this cart update.\n\n"
+        + "\n".join(f"- {item['product_name']}: {item['quantity']}" for item in confirmed)
+        + ("\n\nUnavailable from this request:\n" + "\n".join(unavailable) if unavailable else "")
+        + "\n\nReply yes to add these medicines or no to cancel.",
+    }
+
+
+def option_number(text):
+    ordinal_options = {
+        "one": 1,
+        "first": 1,
+        "two": 2,
+        "second": 2,
+        "three": 3,
+        "third": 3,
+        "four": 4,
+        "fourth": 4,
+        "five": 5,
+        "fifth": 5,
+        "six": 6,
+        "sixth": 6,
+        "seven": 7,
+        "seventh": 7,
+        "eight": 8,
+        "eighth": 8,
+        "nine": 9,
+        "ninth": 9,
+        "ten": 10,
+        "tenth": 10
+    }
+
+    option_match = re.fullmatch(
+        r"(?:the\s+)?"
+        r"(?:option\s+|number\s+)?"
+        r"(\d+|one|two|three|four|five|"
+        r"six|seven|eight|nine|ten|"
+        r"first|second|third|fourth|fifth|"
+        r"sixth|seventh|eighth|ninth|tenth)"
+        r"(?:\s+(?:one|option|product))?",
+        text
+    )
+
+    if option_match:
+        value = option_match[1]
+        return int(value) if value.isdigit() else ordinal_options[value]
+    return None
+
+
 def clarification_handler(
     state: ChatState,
     config: RunnableConfig
@@ -1554,6 +1688,105 @@ def clarification_handler(
     quantity = pending["quantity"]
     form = pending.get("form", "")
     stage = pending["stage"]
+    all_candidates = pending.get("candidates", [])
+    page = pending.get("candidate_page", 0)
+    candidates = catalogue_product_page(all_candidates, page) if stage == "SELECT_PRODUCT" else all_candidates
+    selected_card = None
+    quantity_change = re.fullmatch(rf"make it ({NUMBER_PATTERN})[.?!]?", message.casefold())
+    if quantity_change and stage in {"SELECT_STRENGTH", "SELECT_PRODUCT", "CONFIRM_PRODUCT"}:
+        updated_quantity = parse_quantity(quantity_change[1])
+        if stage == "CONFIRM_PRODUCT":
+            inventory = check_inventory_by_product_id(pending["product_id"], updated_quantity)
+            if inventory["status"] != "AVAILABLE":
+                return {"response": "That quantity is unavailable. Please choose another quantity."}
+        return {
+            "pending_order": {**pending, "quantity": updated_quantity, "action_id": str(uuid4())},
+            "response": (f"Quantity updated to {updated_quantity}. "
+                         + ("Reply yes to add it to your cart or no to cancel."
+                            if stage == "CONFIRM_PRODUCT" else "Please select the product.")),
+        }
+    if stage in {"SELECT_PRODUCT", "SELECT_STRENGTH"}:
+        normalized = message.casefold().rstrip(".!?")
+        if normalized in {"cancel", "cancel that", "no", "nothing else"}:
+            return {"pending_order": None, "response": "Medicine selection cancelled."}
+        numbered_add = re.fullmatch(rf"add ({NUMBER_PATTERN}) of (.+)", normalized)
+        if numbered_add and option_number(numbered_add[2]) is not None:
+            quantity = parse_quantity(numbered_add[1])
+            pending = {**pending, "quantity": quantity}
+            message = normalized = numbered_add[2]
+
+        available_only = normalized in {"show only available products", "show available products", "show in-stock products"}
+        cheaper_options = normalized in {"show me cheaper options", "show cheaper options", "show cheaper products"}
+        product_filter = re.fullmatch(r"show me (?:the )?(\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu))\s+(\w+)", normalized)
+        if available_only or cheaper_options or product_filter:
+            if available_only:
+                filtered = [row for row in all_candidates if (row.get("stock_quantity") or 0) > 0]
+            elif cheaper_options:
+                filtered = sorted((row for row in all_candidates if row.get("price_inr") is not None),
+                                  key=lambda row: row["price_inr"])
+            else:
+                strength = extract_strength(product_filter[1])
+                form = product_filter[2]
+                filtered = [
+                    row for row in all_candidates
+                    if extract_strength(row.get("strength") or row["product_name"]) == strength
+                    and re.search(r"\b" + re.escape(form) + r"s?\b", (row.get("dosage_form") or row["product_name"]).casefold())
+                ]
+            if not filtered:
+                return {"response": "None of the current catalogue matches meet that filter. Try another selection."}
+            return {
+                "pending_order": {**pending, "stage": "SELECT_PRODUCT", "candidate_page": 0, "candidates": filtered},
+                "response": build_clarification_response(medicine, filtered, group_strengths=False),
+            }
+
+        selection = re.fullmatch(r"select-catalogue-product (\d+) ([0-9.]+)", message)
+        if selection:
+            if selection[2] == str(pending.get("confirmation_created_at")):
+                selected_card = next((row for row in candidates if str(row["product_id"]) == selection[1]), None)
+            if not selected_card:
+                return {"response": "That selection has expired. Please use the latest catalogue options."}
+        elif normalized in {"show me other options", "show options", "show me the options"} and candidates:
+            next_page = catalogue_product_page(all_candidates, page + 1)
+            if normalized == "show me other options" and next_page:
+                return {
+                    "pending_order": {**pending, "stage": "SELECT_PRODUCT", "candidate_page": page + 1},
+                    "response": build_clarification_response(medicine, next_page, group_strengths=False),
+                }
+            prefix = "There are no further matches.\n\n" if normalized == "show me other options" else ""
+            return {"response": prefix + build_clarification_response(
+                medicine, candidates, group_strengths=stage == "SELECT_STRENGTH"
+            )}
+        elif stage == "SELECT_PRODUCT" and len(candidates) == 1 and normalized in {"yes", "yes please"}:
+            selected_card = candidates[0]
+        elif stage == "SELECT_STRENGTH" and (ordinal := option_number(normalized)) is not None:
+            strengths = pending.get("strengths", [])
+            if 1 <= ordinal <= len(strengths):
+                matching = [row for row in candidates if extract_strength(row["product_name"]) == strengths[ordinal - 1]]
+                if len(matching) == 1:
+                    selected_card = matching[0]
+                elif matching:
+                    return {
+                        "pending_order": {**pending, "stage": "SELECT_PRODUCT", "candidates": matching},
+                        "response": build_clarification_response(medicine, matching, group_strengths=False),
+                    }
+        elif normalized in {"cheaper one", "the cheaper one", "cheapest", "the cheapest one"}:
+            priced = sorted((row for row in candidates if row.get("price_inr") is not None), key=lambda row: row["price_inr"])
+            if priced and (len(priced) == 1 or priced[0]["price_inr"] < priced[1]["price_inr"]):
+                selected_card = priced[0]
+        else:
+            form_match = re.fullmatch(r"(?:the )?(tablet|capsule|syrup|suspension|drops|cream|ointment)(?:,? not the .+)?", normalized)
+            strength = extract_strength(message) if stage == "SELECT_PRODUCT" else None
+            if form_match or strength:
+                narrowed = [
+                    row for row in candidates
+                    if (not form_match or re.search(r"\b" + form_match[1] + r"s?\b", (row.get("dosage_form") or row["product_name"]).casefold()))
+                    and (not strength or extract_strength(row.get("strength") or row["product_name"]) == strength)
+                ]
+                if len(narrowed) == 1:
+                    selected_card = narrowed[0]
+        if selected_card:
+            stage = "SELECT_PRODUCT"
+
 
 
         # ============================================================
@@ -1566,7 +1799,7 @@ def clarification_handler(
         answer = answer.rstrip(".?!।॥").strip()
 
         if answer in {
-            "no", "cancel", "stop",
+            "no", "cancel", "cancel that", "stop",
             "never mind", "no thanks"
         }:
 
@@ -1601,6 +1834,15 @@ def clarification_handler(
         selected_quantity = parse_quantity(
             quantity_match.group(1)
         )
+
+        if pending.get("selected_catalogue_product"):
+            inventory = check_inventory_by_product_id(pending["product_id"], selected_quantity)
+            if inventory["status"] != "AVAILABLE" or inventory["product_name"] != pending["product_name"]:
+                return {"response": "That selection or quantity is unavailable. Enter another quantity or cancel."}
+            return clarification_handler({
+                **state, "messages": [HumanMessage(content="yes")],
+                "pending_order": {**pending, "quantity": selected_quantity, "stage": "CONFIRM_PRODUCT"},
+            }, config)
 
         query = " ".join(
             part for part in [
@@ -1883,9 +2125,9 @@ def clarification_handler(
                     f"{item['quantity']}"
                 )
 
-        lines.append(
-            "\nWould you like anything else?"
-        )
+        from app.agents.cart_agent import cart_agent
+        lines.append(cart_agent.summarize(get_cart(cart_id)))
+        lines.append("\nWould you like anything else?")
 
         next_pending = {
             "stage": "ADDED_TO_CART",
@@ -2104,7 +2346,7 @@ def clarification_handler(
 
         candidates = pending.get("candidates", [])
 
-        selected = None
+        selected = selected_card
 
         selection_text = re.sub(
             r"\s+",
@@ -2112,56 +2354,9 @@ def clarification_handler(
             message.casefold()
         ).strip().rstrip(".?!।॥").strip()
 
-        ordinal_options = {
-            "one": 1,
-            "first": 1,
-            "two": 2,
-            "second": 2,
-            "three": 3,
-            "third": 3,
-            "four": 4,
-            "fourth": 4,
-            "five": 5,
-            "fifth": 5,
-            "six": 6,
-            "sixth": 6,
-            "seven": 7,
-            "seventh": 7,
-            "eight": 8,
-            "eighth": 8,
-            "nine": 9,
-            "ninth": 9,
-            "ten": 10,
-            "tenth": 10
-        }
-
-        option_match = re.fullmatch(
-            r"(?:the\s+)?"
-            r"(?:option\s+|number\s+)?"
-            r"(\d+|one|two|three|four|five|"
-            r"six|seven|eight|nine|ten|"
-            r"first|second|third|fourth|fifth|"
-            r"sixth|seventh|eighth|ninth|tenth)"
-            r"(?:\s+(?:one|option|product))?",
-            selection_text
-        )
-
-        if option_match:
-
-            value = option_match.group(1)
-
-            option_number = (
-                int(value)
-                if value.isdigit()
-                else ordinal_options.get(value)
-            )
-
-            if (
-                option_number is not None
-                and 1 <= option_number <= len(candidates)
-            ):
-
-                selected = candidates[option_number - 1]
+        position = option_number(selection_text)
+        if selected is None and position is not None and 1 <= position <= len(candidates):
+            selected = candidates[position - 1]
 
         # Match complete product names while tolerating
         # transcription punctuation and tablet plurals.
@@ -2224,14 +2419,11 @@ def clarification_handler(
             }
 
         # Recheck inventory before confirmation
-        inventory = check_inventory(
-            medicine_name=selected["product_name"],
-            quantity=quantity
-        )
+        inventory = check_inventory_by_product_id(selected["product_id"], quantity or 1)
 
         if (
             inventory["status"] != "AVAILABLE"
-            or inventory["product_id"] != selected["product_id"]
+            or inventory["product_name"] != selected["product_name"]
         ):
 
             return {
@@ -2241,6 +2433,31 @@ def clarification_handler(
                     "Please choose another product."
                 )
             }
+
+        if "remaining_batch" in pending:
+            return advance_catalogue_batch(pending["remaining_batch"], [
+                *pending["confirmed_batch"],
+                {"product_id": selected["product_id"], "product_name": selected["product_name"],
+                 "quantity": quantity, "action_id": str(uuid4())},
+            ], pending["unavailable_batch"])
+        if quantity is None:
+            return {
+                "pending_order": {
+                    **pending, "stage": "SELECT_QUANTITY",
+                    "selected_catalogue_product": True, "action_id": str(uuid4()),
+                    "product_id": selected["product_id"], "product_name": selected["product_name"],
+                },
+                "response": f"How many units of {selected['product_name']} would you like?",
+            }
+
+        if pending.get("add_on_selection"):
+            return clarification_handler({
+                **state, "messages": [HumanMessage(content="yes")],
+                "pending_order": {
+                    **pending, "stage": "CONFIRM_PRODUCT",
+                    "product_id": selected["product_id"], "product_name": selected["product_name"],
+                },
+            }, config)
 
         # Exact product successfully selected
         return {
@@ -2276,6 +2493,7 @@ def clarification_handler(
             "no",
             "n",
             "cancel",
+            "cancel that",
             "nope",
             "no thanks",
             "no thank you"
@@ -2986,6 +3204,11 @@ memory = SqliteSaver(
 memory.setup()
 
 chat_execution_lock = threading.RLock()
+
+
+def reset_chat_thread(customer_id: str, conversation_id: str) -> None:
+    with chat_execution_lock:
+        memory.delete_thread(f"{customer_id}:{conversation_id}")
 
 chat_graph = graph_builder.compile(
     checkpointer=memory

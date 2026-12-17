@@ -458,3 +458,90 @@ PharmAgent is an academic software engineering and agentic AI demonstration.
 It is not a licensed pharmacy, medical diagnostic system or substitute for a qualified healthcare professional.
 
 All demonstration inventory, prices, payments and fulfillment operations must be treated as simulated.
+
+## V5 staff and catalogue workflows
+
+### Staff access
+
+- Customer sign-in and registration remain available at `/user/login` and `/register`.
+- The initial administrator uses the existing local bootstrap, `python -m app.create_admin`, after database initialization. An administrator can then create email-bound invitations from **Staff registration** on the admin dashboard. Invitations expire in 24 hours and can be redeemed once at `/admin/register`. Administrators sign in at `/admin/login` with their email or registered username.
+- Pharmacists apply at `/pharmacist/register` with contact information, licence number and qualification. An administrator reviews those details in the dashboard. Approved applicants can sign in at `/pharmacist/login`. Rejecting an application blocks staff access. Deactivating an approved account also revokes its staff sessions.
+- Staff sessions expire after eight hours and can be revoked at any time by signing out. Set `SESSION_HTTPS_ONLY=true` for HTTPS deployments. Existing staff accounts retain their authorized roles. The former direct pharmacist promotion script points operators to the registration queue.
+
+| Method and path | Use |
+| --- | --- |
+| `GET /{admin,pharmacist}/login`, `GET /{admin,pharmacist}/register` | Staff portal pages |
+| `POST /{admin,pharmacist}/auth/login` | Staff sign-in with `identifier` and `password` |
+| `POST /{admin,pharmacist}/auth/register` | Submit the role-specific registration form |
+| `POST /admin/api/invitations?email=...` | Issue an administrator invitation |
+| `GET /admin/api/pharmacist-registrations` | List applications and current registration states |
+| `PATCH /admin/api/pharmacist-registrations/{customer_id}` | Approve, reject, or deactivate using a JSON `status` |
+| `POST /auth/logout` | End the current session |
+| `POST /api/chat` | Returns catalogue candidates and bounded selection commands when clarification is required |
+
+`PUT /inventory/{product_id}`, `GET /customers` and `GET /customers/{patient_id}/history` require administrator access. Database startup creates `staff_registrations`, `admin_invitations` and `staff_sessions`. The registration rows reference existing customer identities. Invitation and staff session tokens are stored as hashes.
+
+### Catalogue selection
+
+Text and voice use the same inventory matcher. It tries exact product names, normalized names, catalogue aliases, generic and brand names, and partial names before testing spelling similarity with Python's `difflib.SequenceMatcher`. `MEDICINE_FUZZY_MIN_SCORE` defaults to 75 and `MEDICINE_FUZZY_HIGH_SCORE` defaults to 90. Both thresholds are integers from 75 to 100, with the high threshold at least as high as the minimum. Fuzzy candidates require a customer selection even at high scores.
+
+In a request such as “I need some paracetamol,” the assistant presents available catalogue descriptions when there is a choice and asks for quantity after selection. A request such as “I need 2 paracetamol and 1 cetirizine” holds quantities while the customer resolves ambiguous products, then asks them to confirm the batch. The assistant can resolve numbered options, exact product names, strengths, and unique price or form choices. Selection cards use the same pending conversation state and expire after five minutes. Product identity and stock are checked again before cart mutation. Text can add an unambiguous product directly if the request specifies its quantity, strength, and form. Voice retains a confirmation prompt before a direct cart mutation.
+
+### Academic prescription-status exercise
+
+Use a disposable copy of the database. The assignment script defaults to a dry run and selects only unknown policies on products with the combination of a demo catalogue marker, simulated inventory, and an explicit demo-policy source. It preserves existing `TRUE` and `FALSE` values. Unclassified products without confirmed demo provenance remain subject to policy review. A simulation stays labelled as academic-only in demo mode and evaluates as unknown in production checkout.
+
+```powershell
+Copy-Item -LiteralPath .\data\backups\before_v5_20261211_132908_259548.db -Destination .\data\pharmagent-v5-demo.db
+.\venv\Scripts\python.exe -m scripts.assign_demo_prescriptions .\data\pharmagent-v5-demo.db --ratio 0.50 --seed 5 --dry-run
+.\venv\Scripts\python.exe -m scripts.assign_demo_prescriptions .\data\pharmagent-v5-demo.db --ratio 0.50 --seed 5 --apply
+```
+
+Use any separately prepared SQLite snapshot in place of the example backup filename. The apply command produces a verified backup under the database directory's `backups` folder. It sets the synthetic source, clears the verification timestamp and records the previous status, source, seed, ratio, and new status in `demo_prescription_assignment_audit` in the same transaction. Use the backup output path to open a pre-migration copy for rollback verification. To restore a database in place, stop every application and worker using it, preserve a backup of its current state, and use SQLite's backup API to restore the verified snapshot to the stopped database. A whole-database restore also restores the other tables to the snapshot time.
+
+### Start and test with PowerShell
+
+```powershell
+.\venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+.\venv\Scripts\python.exe -m scripts.run_isolated_tests --v5
+.\venv\Scripts\python.exe -m scripts.run_isolated_tests --snapshot .\data\backups\before_v5_20261211_132908_259548.db --legacy-fixtures
+```
+
+The test runner uses disposable application and database copies, blocks outbound socket connections, and supplies dummy payment credentials. The `--legacy-fixtures` option adds synthetic rows required by older scripts. `--smokes` includes standalone legacy scripts and prints the reasons for skipping interactive or externally connected examples. See the [V5 development report](docs/v5-development-report.md) for test results and the manual verification checklist.
+
+## Advanced V5 operations
+
+The **Recovery and restocking** section of the administrator dashboard shows recovery jobs, restocking diagnostics, worker health, execution traces, database backup history, batch inventory, and filtered operational metrics. The customer dashboard has an in-app notification inbox and stock alerts. Chat and voice can reset their own saved conversation without changing the customer's cart or orders.
+
+Real inventory stays subject to normal purchase and prescription controls. For batch-managed inventory, enter a complete, verified opening manifest for stock already on hand. Future receipts record their actual batch and expiry, with early-expiry batches allocated first. An expired or quarantined batch is excluded from saleable availability. Existing unbatched inventory remains compatible. Use the batch register for receiving or quarantining batch-managed stock.
+
+The recovery worker uses bounded, audited retries for Ollama connectivity. Native invoice, notification, refund, fulfillment and payment workflows retain their domain-specific integrity checks. Review-only incidents appear in the recovery dashboard. The worker never creates a replacement charge or approves a prescription.
+
+Optional local OCR supports PNG and JPEG images for approved pharmacists. Install Tesseract and its English language data, then set `PRESCRIPTION_OCR_BINARY` to the absolute executable path and restart the server. OCR output is an editable, temporary draft and remains unverified. [Tesseract installation guidance](https://tesseract-ocr.github.io/tessdoc/Installation)
+
+```powershell
+.\venv\Scripts\python.exe -m scripts.demo_autonomous_restocking
+.\venv\Scripts\python.exe -m scripts.demo_offline_checkout
+.\venv\Scripts\python.exe -m scripts.demo_offline_checkout --confirm-simulated-payment
+```
+
+The offline checkout is a standalone simulation in a temporary database. It does not use the normal Razorpay payment tables. The [advanced V5 development report](docs/v5-advanced-operations.md) documents architecture, APIs, migrations, results, and the remaining verification work.
+
+## Recognition upgrades
+
+Typed and spoken orders share the inventory catalogue resolver. The resolver keeps Unicode letters and marks, checks known aliases and active ingredients, and constrains candidates by the strength and form supplied. Fuzzy results still require product confirmation. Voice and pharmacist OCR provide separate read-only suggestions alongside the original text.
+
+Install optional accelerators with `python -m pip install -r scripts/requirements-recognition.txt`. RapidFuzz supplies the similarity scorer when installed. The built-in string comparison remains available without it. OpenCV supports selective upscaling and local contrast correction. OCR also applies embedded camera orientation when available. Clear images can go straight to Tesseract. Tesseract continues to require a locally installed executable and English language data. Word bounding boxes refer to the image sent to Tesseract, which may differ in scale or orientation from the upload. [RapidFuzz](https://github.com/rapidfuzz/RapidFuzz) · [OpenCV image processing](https://docs.opencv.org/4.4.0/d7/d4d/tutorial_py_thresholding.html)
+
+For a 4 GB CPU-only machine, start with the default multilingual Whisper `base` model. It loads locally using CPU INT8 with two compute threads and keeps a single model in memory. The `small` option also requires locally cached weights and should be evaluated separately. Set `WHISPER_PROMPT_EN`, `WHISPER_PROMPT_HI`, or `WHISPER_PROMPT_MR` to supply short vocabulary for that language. Voice retains the original transcript and returns segment times and model scores. Those scores are diagnostics, not calibrated probabilities of correct medicine identity.
+
+```bash
+python -m scripts.run_isolated_tests --match recognition_upgrade
+python -m scripts.benchmark_recognition /private/path/manifest.jsonl
+WHISPER_MODEL=small python -m scripts.benchmark_recognition /private/path/manifest.jsonl
+PRESCRIPTION_OCR_PREPROCESS=false python -m scripts.benchmark_recognition /private/path/manifest.jsonl
+```
+
+Use the same private JSONL manifest across runs. Each row supplies `mode` (`voice` or `ocr`), `file` relative to the manifest, reference `text`, `language` for voice, `media_type` for OCR, and optional expected catalogue `product_id`. The benchmark reports aggregate WER, CER, top-1 and top-3 catalogue accuracy for labelled samples, wrong-first-suggestion and clarification rates, and wall and CPU times. Use `/usr/bin/time -v` on Arch Linux for peak process RSS. Use synthetic or consented fixtures outside Git.
+
+Representative recordings and labelled prescription images are needed to measure real accuracy. Handwriting, general transliteration, document deskew and shadow removal, and separate strength and form benchmark metrics remain pending.

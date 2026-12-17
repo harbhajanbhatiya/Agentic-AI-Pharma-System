@@ -1,3 +1,4 @@
+from app.services.agent_monitor import monitor_agent
 from app.services.inventory_service import check_inventory
 from app.schemas.inventory import (
     InventoryResult,
@@ -5,6 +6,7 @@ from app.schemas.inventory import (
 )
 
 
+@monitor_agent("InventoryAgent", "CHECK_INVENTORY")
 def run_inventory_agent(medicine_name: str, quantity: int):
     """
     Check inventory for a single medicine.

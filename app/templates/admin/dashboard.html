@@ -67,6 +67,15 @@
             Prescriptions
         </button>
 
+        <button class="nav-item" data-section="staff-registration">
+            <i class="fa-solid fa-user-shield"></i>
+            Staff registration
+        </button>
+
+        <button class="nav-item" data-section="recovery-panel">
+            <i class="fa-solid fa-shield-halved"></i>
+            Recovery and restocking
+        </button>
     </nav>
 
     <button id="logout-button" class="logout-button">
@@ -1120,6 +1129,84 @@
 
     </section>
 
+
+<section id="staff-registration" class="dashboard-section" aria-labelledby="staff-registration-heading" hidden>
+  <h2 id="staff-registration-heading">Staff registration</h2>
+  <form id="admin-invitation">
+    <label for="admin-invitation-email">Invite an administrator by email</label>
+    <input id="admin-invitation-email" name="email" type="email" required>
+    <button type="submit" class="btn btn-outline btn-sm">Create invitation</button>
+    <label for="admin-invitation-code">Invitation code</label>
+    <input id="admin-invitation-code" type="text" readonly>
+  </form>
+  <h3>Pharmacist registrations</h3>
+  <button id="load-staff-registrations" type="button" class="btn btn-outline btn-sm">Load registrations</button>
+  <p id="staff-review-message" role="status"></p>
+  <ul id="pharmacist-registrations"></ul>
+</section>
+<script src="/static/js/staff-review.js" defer></script>
+<section id="recovery-panel" class="dashboard-section" hidden>
+  <h2>Recovery and restocking</h2>
+  <p id="recovery-message" role="status"></p>
+  <h3>Operations analytics</h3>
+  <form id="operations-filters">
+    <label>From <input name="start" type="date"></label>
+    <label>Through <input name="end" type="date"></label>
+    <label>Order status <input name="order_status" placeholder="COMPLETED"></label>
+    <label>Product category <input name="category"></label>
+    <label>Inventory <select name="inventory_state"><option value="">All</option><option>AVAILABLE</option><option>LOW_STOCK</option><option>OUT_OF_STOCK</option><option>UNKNOWN</option></select></label>
+    <label>Agent status <select name="agent_status"><option value="">All</option><option>SUCCESS</option><option>FAILED</option><option>SKIPPED</option><option>REVIEW_REQUIRED</option></select></label>
+    <label>Worker status <select name="worker_status"><option value="">All</option><option>running</option><option>stopped</option></select></label>
+    <button class="btn btn-outline btn-sm" type="submit">Load analytics</button>
+  </form>
+  <dl id="operations-analytics"></dl>
+  <h3>Recovery jobs</h3>
+  <div data-recovery-load></div>
+  <div id="recovery-report"></div>
+  <h3>Restocking diagnostics</h3>
+  <div data-restock-load></div>
+  <div id="restock-diagnostics"></div>
+  <div id="restock-diagnostics-next"></div>
+  <h3>Database backups</h3>
+  <div data-backup-actions></div>
+  <ul id="backup-history"></ul>
+  <h3>Worker health</h3>
+  <div data-worker-actions></div>
+  <ul id="worker-health"></ul>
+  <h3>Agent traces</h3>
+  <div data-trace-actions></div>
+  <ul id="recent-traces"></ul>
+  <h3>Batch inventory</h3>
+  <form id="batch-register-form">
+    <label for="batch-product">Product ID</label>
+    <input id="batch-product" name="product_id" type="number" min="1" required>
+    <label for="batch-window">Expiry alert window</label>
+    <select id="batch-window"><option value="30">30 days</option><option value="60">60 days</option><option value="90">90 days</option></select>
+    <button type="button" class="btn btn-outline btn-sm" id="batch-load">Load batches</button>
+    <fieldset>
+      <legend>Record received or existing stock</legend>
+      <p>For initial enrollment, enter a complete manifest for the existing quantity.</p>
+      <div id="batch-fields"></div>
+      <button type="button" class="btn btn-outline btn-sm" id="batch-add">Add batch row</button>
+      <button type="submit" class="btn btn-primary btn-sm">Record batches</button>
+    </fieldset>
+  </form>
+  <template id="batch-row-template">
+    <fieldset>
+      <legend>Batch details</legend>
+      <label>Batch number <input name="batch_number" maxlength="80" required></label>
+      <label>Quantity <input name="quantity" type="number" min="1" max="1000000" required></label>
+      <label>Expiry <input name="expiry_date" type="date" required></label>
+      <label>Received <input name="received_on" type="date" required></label>
+      <label>Manufactured <input name="manufactured_on" type="date"></label>
+      <label>Supplier reference <input name="supplier_reference" maxlength="120"></label>
+      <button type="button" class="btn btn-ghost btn-sm" data-remove-batch>Remove row</button>
+    </fieldset>
+  </template>
+  <ul id="batch-register-list"></ul>
+</section>
+<script src="/static/js/admin-recovery.js?v=3" defer></script>
+<script src="/static/js/admin-batches.js" defer></script>
 </main>
 
 <!-- ==========================================

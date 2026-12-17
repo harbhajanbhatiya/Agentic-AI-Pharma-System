@@ -1,6 +1,8 @@
+from app.services.agent_monitor import monitor_agent
 from app.services.prescription_service import get_prescription_policy
 
 
+@monitor_agent("PrescriptionAgent", "VALIDATE_PRESCRIPTION")
 def run_safety_agent(
     product_id: int,
     product_name: str | None = None,

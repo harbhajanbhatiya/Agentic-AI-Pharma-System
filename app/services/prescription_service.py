@@ -1,8 +1,25 @@
 import sqlite3
 from pathlib import Path
 
+from app.config import INVENTORY_MODE
+
 BASE_DIR = Path(__file__).resolve().parents[2]
 DB_PATH = BASE_DIR / "data" / "pharmagent.db"
+
+
+SIMULATED_POLICY_SOURCES = frozenset({
+    "SIMULATED V5 ASSIGNMENT (ACADEMIC ONLY)",
+    "SYNTHETIC DEMONSTRATION ONLY",
+    "UNVERIFIED DEMO DATA",
+})
+
+
+def effective_prescription_status(status, source):
+    if status not in {"TRUE", "FALSE", "UNKNOWN"}:
+        return "UNKNOWN"
+    if source in SIMULATED_POLICY_SOURCES and INVENTORY_MODE != "DEMO":
+        return "UNKNOWN"
+    return status
 
 
 def get_prescription_policy(product_id: int):
@@ -40,13 +57,19 @@ def get_prescription_policy(product_id: int):
             "UNKNOWN": "Prescription policy has not been verified."
         }
 
-        policy_status = policy.get("prescription_required")
-
-        if policy_status not in messages:
-            policy["prescription_required"] = "UNKNOWN"
+        original_status = policy["prescription_required"]
+        source = policy["verification_source"]
+        status = effective_prescription_status(original_status, source)
+        policy["prescription_required"] = status
+        policy["is_simulated"] = source in SIMULATED_POLICY_SOURCES
+        if original_status not in messages:
             policy["message"] = "Prescription policy contains an invalid value and requires verification."
+        elif policy["is_simulated"] and INVENTORY_MODE != "DEMO":
+            policy["message"] = "This simulated classification requires pharmacist review."
+        elif policy["is_simulated"]:
+            policy["message"] = f"Academic demonstration only. {messages[status]}"
         else:
-            policy["message"] = messages[policy_status]
+            policy["message"] = messages[status]
 
         return policy
 

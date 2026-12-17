@@ -1,3 +1,4 @@
+from app.services.inventory_batch_service import allocate_fefo, available_stock_expression
 import sqlite3
 from pathlib import Path
 from contextlib import closing
@@ -221,9 +222,10 @@ def fulfill_order(order_id: int, customer_id: str):
 
                 # 8. Validate inventory.
 
-                inventory = conn.execute("""
-                    SELECT stock_quantity, inventory_source
-                    FROM inventory
+                saleable_stock = available_stock_expression(conn)
+                inventory = conn.execute(f"""
+                    SELECT {saleable_stock} AS stock_quantity, inventory_source
+                    FROM inventory i
                     WHERE product_id = ?
                 """, (product_id,)).fetchone()
 
@@ -247,25 +249,26 @@ def fulfill_order(order_id: int, customer_id: str):
 
                 # 9. Deduct inventory atomically.
 
-                cursor = conn.execute("""
-                    UPDATE inventory
-                    SET
-                        stock_quantity = stock_quantity - ?,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE product_id = ?
-                      AND stock_quantity >= ?
-                      AND inventory_source = ?
-                """, (
-                    quantity,
-                    product_id,
-                    quantity,
-                    inventory["inventory_source"]
-                ))
+                if not allocate_fefo(conn, product_id, item["order_item_id"], quantity):
+                    cursor = conn.execute("""
+                        UPDATE inventory
+                        SET
+                            stock_quantity = stock_quantity - ?,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE product_id = ?
+                          AND stock_quantity >= ?
+                          AND inventory_source = ?
+                    """, (
+                        quantity,
+                        product_id,
+                        quantity,
+                        inventory["inventory_source"]
+                    ))
 
-                if cursor.rowcount != 1:
-                    raise ValueError(
-                        f"Inventory deduction failed: {product_id}"
-                    )
+                    if cursor.rowcount != 1:
+                        raise ValueError(
+                            f"Inventory deduction failed: {product_id}"
+                        )
 
                 # Capture historical purchase cost.
 

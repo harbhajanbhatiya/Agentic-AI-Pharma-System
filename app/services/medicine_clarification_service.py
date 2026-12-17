@@ -1,6 +1,14 @@
 import re
 
 
+PRODUCTS_PER_PAGE = 5
+
+
+def catalogue_product_page(candidates, page=0):
+    start = page * PRODUCTS_PER_PAGE
+    return candidates[start:start + PRODUCTS_PER_PAGE]
+
+
 STRENGTH_PATTERN = re.compile(
     r"\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu)\b",
     re.IGNORECASE
@@ -18,7 +26,8 @@ def extract_strength(product_name: str) -> str | None:
 
 def build_clarification_response(
     medicine_name: str,
-    candidates: list
+    candidates: list,
+    *, group_strengths: bool = True
 ) -> str:
 
     if not candidates:
@@ -50,7 +59,7 @@ def build_clarification_response(
                 []
             ).append(product)
 
-    if len(strengths) > 1:
+    if group_strengths and len(strengths) > 1:
 
         options = "\n".join(
             f"{index}. {strength}"
@@ -86,5 +95,5 @@ def build_clarification_response(
 
     return (
         f"I found {products[0]['product_name']}. "
-        f"Would you like to select this product?"
+        f"Reply with the product name or select it from the catalogue options."
     )

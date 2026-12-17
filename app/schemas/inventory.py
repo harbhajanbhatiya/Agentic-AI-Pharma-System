@@ -3,6 +3,18 @@ from pydantic import BaseModel, Field
 
 
 class InventoryCandidate(BaseModel):
+    brand_name: str | None = None
+    generic_name: str | None = None
+    strength: str | None = None
+    dosage_form: str | None = None
+    package_size: str | None = None
+    price_inr: float | None = None
+    stock_quantity: int | None = None
+    prescription_status: str | None = None
+    prescription_source: str | None = None
+    is_simulated_policy: bool = False
+    match_score: int | None = None
+    match_confidence: str | None = None
     product_id: int
     product_name: str
     match_method: Literal[
@@ -10,7 +22,7 @@ class InventoryCandidate(BaseModel):
         "NORMALIZED",
         "PARTIAL",
         "FUZZY",
-        "ALIAS"
+        "ALIAS", "CATALOGUE_NAME"
     ]
 
 
@@ -41,7 +53,7 @@ class InventoryResult(BaseModel):
     ] = "UNKNOWN"
 
     match_method: Optional[
-        Literal["EXACT", "NORMALIZED", "PARTIAL", "FUZZY","ALIAS"]
+        Literal["EXACT", "NORMALIZED", "PARTIAL", "FUZZY","ALIAS", "CATALOGUE_NAME"]
     ] = None
 
     candidates: list[InventoryCandidate] = Field(

@@ -1,3 +1,4 @@
+from app.services.worker_health_service import worker_cycle_finished, worker_cycle_started
 import logging
 import threading
 
@@ -93,11 +94,16 @@ def refund_worker_loop():
 
     while not _stop_event.is_set():
 
+        worker_cycle_started()
         try:
             process_refund_cycle()
 
-        except Exception:
+        except Exception as error:
+            worker_cycle_finished(error)
             logger.exception("Refund worker cycle failed.")
+
+        else:
+            worker_cycle_finished()
 
         _stop_event.wait(REFUND_INTERVAL)
 

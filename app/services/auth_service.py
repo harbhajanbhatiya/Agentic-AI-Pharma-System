@@ -76,6 +76,12 @@ def get_customer_role(customer_id: str):
             return None
 
         role = customer["role"]
+        if role in ("PHARMACIST", "ADMIN"):
+            registration = conn.execute("""
+                SELECT status FROM staff_registrations WHERE customer_id = ?
+            """, (customer_id,)).fetchone()
+            if registration and registration["status"] != "APPROVED":
+                return None
 
         if role not in ("CUSTOMER", "PHARMACIST", "ADMIN"):
             return None

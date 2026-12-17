@@ -41,6 +41,7 @@ beautifulsoup4
 # PDF processing and invoice generation
 pypdf
 reportlab
+Pillow
 
 # Voice assistant
 faster-whisper==1.2.1

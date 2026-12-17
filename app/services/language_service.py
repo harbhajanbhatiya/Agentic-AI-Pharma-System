@@ -52,7 +52,11 @@ COMMAND_ALIASES = {
     "bill kitna hai": "how much is my total",
     "bill kiti zale": "how much is my total",
     "cart khali karo": "clear my cart",
-    "cart rikama kara": "clear my cart"
+    "cart rikama kara": "clear my cart",
+    "mera order kaha hai": "track my order",
+    "mera order kahan hai": "track my order",
+    "मेरा ऑर्डर कहाँ है": "track my order",
+    "माझी ऑर्डर कुठे आहे": "track my order"
 }
 
 
@@ -98,6 +102,33 @@ DEVANAGARI_DIGITS = str.maketrans(
     "०१२३४५६७८९",
     "0123456789"
 )
+
+
+MIXED_REQUEST = re.compile(
+    r"^(?:(?:mujhe|mala|मुझे|मला)\s+(.+?)\s+(?:chahiye|pahije|चाहिए|पाहिजे)"
+    r"|(?:add\s+karo|add\s+kara|add\s+करो|add\s+करा)\s+(.+))$",
+    re.IGNORECASE,
+)
+MIXED_NUMBER = {"ek": "1", "do": "2", "don": "2", "teen": "3", "tin": "3",
+                "एक": "1", "दो": "2", "दोन": "2", "तीन": "3"}
+MIXED_NEGATIVE = {"nahi", "nahin", "nako", "mat", "नहीं", "नही", "नको", "मत"}
+
+
+def _normalize_mixed_order(text, stage):
+    match = MIXED_REQUEST.fullmatch(text)
+    if not match:
+        return None
+    body = next(group for group in match.groups() if group)
+    if MIXED_NEGATIVE.intersection(body.casefold().split()):
+        return "cancel"
+    head, separator, rest = body.partition(" ")
+    if separator and head.casefold() in MIXED_NUMBER:
+        body = MIXED_NUMBER[head.casefold()] + " " + rest
+    if re.fullmatch(r"[1-9]\d{0,5}(?:\s+(?:units?|tablets?|capsules?))?", body, re.IGNORECASE):
+        return body if stage == "SELECT_QUANTITY" else "please specify a catalogue medicine"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .,/&+-]{0,130}", body):
+        return None
+    return ("I need " if re.match(r"\d+\s", body) else "I need some ") + body
 
 
 def normalize_multilingual_command(
@@ -170,4 +201,4 @@ def normalize_multilingual_command(
 
             return key
 
-    return text
+    return _normalize_mixed_order(" ".join(text.split()).rstrip(".?!।"), stage) or text

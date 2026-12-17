@@ -2,6 +2,8 @@ import json
 import logging
 import uuid
 
+from app.services.agent_trace_service import add_trace_span
+
 from contextlib import closing
 
 from app.database.db import get_connection
@@ -221,6 +223,8 @@ def record_activity(
                 ))
 
                 inserted = cursor.rowcount == 1
+                if inserted:
+                    add_trace_span(conn, execution_id)
 
         return inserted
 

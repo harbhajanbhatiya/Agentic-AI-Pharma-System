@@ -1,3 +1,4 @@
+from app.services.worker_health_service import worker_cycle_finished, worker_cycle_started
 import logging
 import threading
 
@@ -70,16 +71,21 @@ def invoice_worker_loop():
 
     while not _stop_event.is_set():
 
+        worker_cycle_started()
         try:
 
             process_invoice_cycle()
 
         except Exception as error:
+            worker_cycle_finished(error)
 
             logger.error(
                 "Invoice Agent cycle failed: %s",
                 type(error).__name__
             )
+
+        else:
+            worker_cycle_finished()
 
         _stop_event.wait(INVOICE_INTERVAL)
 

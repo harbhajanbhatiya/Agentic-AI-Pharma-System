@@ -1,3 +1,4 @@
+from app.services.inventory_batch_service import is_batch_managed
 from contextlib import closing
 
 
@@ -22,6 +23,82 @@ from app.agents.inventory_forecasting_agent import (
 MAX_RESTOCK_QUANTITY = 100
 MAX_AUTOMATIC_RESTOCKS_PER_DAY = 10
 MAX_AUTOMATIC_UNITS_PER_DAY = 500
+
+
+def automatic_restocking_enabled(conn):
+    if not (INVENTORY_MODE == "DEMO" and INVENTORY_WORKER_ENABLED and AUTO_RESTOCK_ENABLED):
+        return False
+    if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'restocking_control'").fetchone():
+        return True  # Compatibility with legacy stores before startup applies the additive schema.
+    control = conn.execute("SELECT enabled FROM restocking_control WHERE singleton = 1").fetchone()
+    return control is None or bool(control[0])
+
+
+def set_automatic_restocking(admin_id, enabled):
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        require_admin_account(conn, admin_id)
+        if enabled and not (INVENTORY_MODE == "DEMO" and INVENTORY_WORKER_ENABLED and AUTO_RESTOCK_ENABLED):
+            raise ValueError("Enable DEMO inventory automation in configuration first.")
+        conn.execute("""
+            INSERT INTO restocking_control(singleton, enabled, changed_by)
+            VALUES (1, ?, ?)
+            ON CONFLICT(singleton) DO UPDATE SET enabled = excluded.enabled,
+                changed_by = excluded.changed_by, changed_at = CURRENT_TIMESTAMP
+        """, (int(enabled), admin_id))
+        return {"enabled": automatic_restocking_enabled(conn)}
+
+
+def restocking_diagnostics(after=0, limit=100):
+    with closing(get_connection()) as conn:
+        enabled = automatic_restocking_enabled(conn)
+        items = conn.execute("""
+            WITH daily AS (
+                SELECT COUNT(*) AS executions, COALESCE(SUM(proposed_quantity), 0) AS units
+                FROM restock_proposals WHERE status = 'APPLIED' AND resolved_by = ?
+                  AND resolved_at >= datetime('now', '-1 day')
+            )
+            SELECT m.product_id, m.product_name, i.stock_quantity, i.inventory_source,
+                   f.confidence, f.reorder_point, f.updated_at AS forecast_at,
+                   CASE
+                     WHEN i.inventory_source IS NULL OR i.stock_quantity IS NULL THEN 'INVENTORY_UNKNOWN'
+                     WHEN i.inventory_source <> 'SIMULATED' OR m.product_name NOT LIKE 'DEMO %'
+                       THEN 'NON_SIMULATED_PRODUCT'
+                     WHEN EXISTS (SELECT 1 FROM inventory_batches b WHERE b.product_id = m.product_id)
+                       THEN 'BATCH_RECEIPT_REQUIRED'
+                     WHEN f.product_id IS NULL THEN 'NO_FORECAST'
+                     WHEN f.updated_at < datetime('now', '-15 minutes') THEN 'STALE_FORECAST'
+                     WHEN f.current_stock <> i.stock_quantity THEN 'STOCK_CHANGED'
+                     WHEN f.forecast_status = 'INSUFFICIENT_DATA' THEN 'NO_DEMAND_HISTORY'
+                     WHEN COALESCE(f.average_daily_demand, 0) <= 0 THEN 'ZERO_DEMAND'
+                     WHEN f.demand_days < 5 THEN 'INSUFFICIENT_HISTORY'
+                     WHEN f.requires_review = 1 OR f.confidence NOT IN ('HIGH', 'MEDIUM')
+                       THEN 'LOW_FORECAST_CONFIDENCE'
+                     WHEN f.forecast_status NOT IN ('RESTOCK_REQUIRED', 'OUT_OF_STOCK')
+                       THEN 'STOCK_ABOVE_REORDER_POINT'
+                     WHEN f.data_source <> 'VERIFIED_COMPLETED_ORDERS' THEN 'UNVERIFIED_HISTORY'
+                     WHEN f.confidence <> 'HIGH' THEN 'APPROVAL_REQUIRED'
+                     WHEN NOT ? THEN 'AUTO_RESTOCK_DISABLED'
+                     WHEN EXISTS (SELECT 1 FROM restock_proposals p WHERE p.product_id = m.product_id
+                         AND p.status = 'APPLIED' AND p.resolved_at >= datetime('now', '-1 day'))
+                       THEN 'COOLDOWN_ACTIVE'
+                     WHEN daily.executions >= ? OR daily.units + MIN(f.suggested_restock_quantity, ?) > ?
+                       THEN 'DAILY_LIMIT_REACHED'
+                     ELSE 'ELIGIBLE'
+                   END AS reason
+            FROM medicines m
+            LEFT JOIN inventory i USING(product_id)
+            LEFT JOIN inventory_forecasts f USING(product_id)
+            CROSS JOIN daily
+            WHERE m.is_active = 1 AND m.product_id > ?
+            ORDER BY m.product_id LIMIT ?
+        """, (SYSTEM_INVENTORY_AGENT_ID, enabled, MAX_AUTOMATIC_RESTOCKS_PER_DAY,
+              MAX_RESTOCK_QUANTITY, MAX_AUTOMATIC_UNITS_PER_DAY, after, limit + 1)).fetchall()
+        return {
+            "automatic_enabled": enabled,
+            "items": [dict(row) for row in items[:limit]],
+            "next_after": items[limit - 1]["product_id"] if len(items) > limit else None,
+        }
 
 
 def require_admin_account(conn, admin_id):
@@ -115,9 +192,7 @@ def apply_restock_proposal(
             if automated:
 
                 if (
-                    INVENTORY_MODE != "DEMO"
-                    or not INVENTORY_WORKER_ENABLED
-                    or not AUTO_RESTOCK_ENABLED
+                    not automatic_restocking_enabled(conn)
                     or admin_id != SYSTEM_INVENTORY_AGENT_ID
                 ):
                     raise PermissionError(
@@ -171,6 +246,8 @@ def apply_restock_proposal(
                 )
 
             product_id = proposal["product_id"]
+            if is_batch_managed(conn, product_id):
+                raise ValueError("Receive batch-managed stock through the batch register.")
 
             item = conn.execute("""
                 SELECT
@@ -210,6 +287,15 @@ def apply_restock_proposal(
                 raise ValueError(
                     "Stock has changed. Run forecasting again."
                 )
+
+            if automated:
+                current = conn.execute("""
+                    SELECT 1 FROM inventory_forecasts
+                    WHERE product_id = ? AND current_stock = ?
+                      AND updated_at >= datetime('now', '-15 minutes')
+                """, (product_id, previous_quantity)).fetchone()
+                if not current:
+                    raise ValueError("Forecast is stale or inventory has changed.")
 
             # Recalculate using current database information.
 

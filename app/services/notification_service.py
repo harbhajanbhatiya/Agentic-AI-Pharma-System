@@ -233,3 +233,46 @@ def get_notification_summary():
             summary[row["notification_status"]] = row["total"]
 
         return summary
+
+def initialize_notification_inbox(conn):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS notification_reads (
+            notification_id INTEGER PRIMARY KEY REFERENCES notifications(notification_id) ON DELETE CASCADE,
+            read_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+
+def notification_inbox(customer_id, before=None):
+    with closing(get_connection()) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'notifications'").fetchone():
+            return {"unread": 0, "items": [], "next_before": None}
+        unread = conn.execute("""
+            SELECT COUNT(*) FROM notifications n LEFT JOIN notification_reads r USING(notification_id)
+            WHERE n.customer_id = ? AND r.read_at IS NULL
+        """, (customer_id,)).fetchone()[0]
+        rows = conn.execute("""
+            SELECT n.notification_id, n.event_type, n.order_id, n.submission_id, n.created_at,
+                   r.read_at FROM notifications n LEFT JOIN notification_reads r USING(notification_id)
+            WHERE n.customer_id = ? AND (? IS NULL OR n.notification_id < ?)
+            ORDER BY n.notification_id DESC LIMIT 51
+        """, (customer_id, before, before)).fetchall()
+        return {"unread": unread, "items": [dict(row) for row in rows[:50]],
+                "next_before": rows[49]["notification_id"] if len(rows) > 50 else None}
+
+
+def mark_inbox_read(customer_id, notification_id=None):
+    with closing(get_connection()) as conn, conn:
+        if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'notifications'").fetchone():
+            return False
+        if notification_id is not None and not conn.execute("""
+            SELECT 1 FROM notifications WHERE customer_id = ? AND notification_id = ?
+        """, (customer_id, notification_id)).fetchone():
+            return False
+        conn.execute("""
+            INSERT INTO notification_reads(notification_id)
+            SELECT notification_id FROM notifications
+            WHERE customer_id = ? AND (? IS NULL OR notification_id = ?)
+            ON CONFLICT DO NOTHING
+        """, (customer_id, notification_id, notification_id))
+        return True

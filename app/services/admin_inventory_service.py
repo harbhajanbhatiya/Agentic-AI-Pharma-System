@@ -1,3 +1,4 @@
+from app.services.inventory_batch_service import is_batch_managed
 from contextlib import closing
 
 from app.database.db import get_connection
@@ -217,6 +218,9 @@ def adjust_inventory(
                 raise ValueError(
                     "Inventory source has not been verified."
                 )
+
+            if is_batch_managed(conn, product_id):
+                raise ValueError("Use batch receipt or quarantine for this product.")
 
             previous_quantity = item["stock_quantity"]
 

@@ -1,14 +1,20 @@
 import math
 
+from app.config import FORECAST_METHOD
+
 
 def forecast_inventory(
     current_stock,
     daily_demand,
     lead_time_days=7,
     forecast_days=30,
-    minimum_stock=5
+    minimum_stock=5,
+    method=None,
 ):
 
+    method = FORECAST_METHOD if method is None else method
+    if method not in {"moving_average", "weighted_moving_average"}:
+        raise ValueError("Unsupported forecasting method.")
     if type(current_stock) is not int or current_stock < 0:
         raise ValueError("Invalid current stock.")
 
@@ -49,7 +55,11 @@ def forecast_inventory(
         1 for value in daily_demand if value > 0
     )
 
-    average_demand = total_demand / observation_days
+    if method == "weighted_moving_average":
+        weights = range(1, observation_days + 1)
+        average_demand = sum(weight * demand for weight, demand in zip(weights, daily_demand)) / sum(weights)
+    else:
+        average_demand = total_demand / observation_days
 
     forecast_demand = math.ceil(
         average_demand * forecast_days
@@ -126,5 +136,21 @@ def forecast_inventory(
         "suggested_restock_quantity": suggested_quantity,
         "confidence": confidence,
         "requires_review": confidence == "LOW",
-        "forecast_method": "HISTORICAL_DAILY_AVERAGE"
+        "forecast_method": (
+            "WEIGHTED_DAILY_AVERAGE" if method == "weighted_moving_average" else "HISTORICAL_DAILY_AVERAGE"
+        )
     }
+
+def holdout_scores(observations, holdout_days=14):
+    """Evaluate only across supplied observed days. Return MAE without fitting on the holdout."""
+    if type(holdout_days) is not int or holdout_days < 1:
+        raise ValueError("Holdout period must be a positive number of days.")
+    if len(observations) <= holdout_days or any(type(day) is not int or day < 0 for day in observations):
+        return None
+    training = observations[:-holdout_days]
+    holdout = observations[-holdout_days:]
+    scores = {}
+    for method in ("moving_average", "weighted_moving_average"):
+        predicted = forecast_inventory(0, training, method=method)["average_daily_demand"]
+        scores[method] = round(sum(abs(predicted - actual) for actual in holdout) / holdout_days, 4)
+    return scores

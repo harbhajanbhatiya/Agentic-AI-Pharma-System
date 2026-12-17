@@ -1,240 +1,148 @@
+from app.services.inventory_batch_service import available_stock_expression
+from difflib import SequenceMatcher
+import os
 import re
 import sqlite3
+import unicodedata
+
+try:
+    from rapidfuzz.fuzz import ratio as rapid_ratio
+except ImportError:
+    rapid_ratio = None
 from pathlib import Path
+
+from app.services.prescription_service import SIMULATED_POLICY_SOURCES, effective_prescription_status
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 DB_PATH = BASE_DIR / "data" / "pharmagent.db"
 
-MAX_CANDIDATES = 5
+MAX_CANDIDATES = 20
+FUZZY_MIN_SCORE = int(os.getenv("MEDICINE_FUZZY_MIN_SCORE", "75"))
+FUZZY_HIGH_SCORE = int(os.getenv("MEDICINE_FUZZY_HIGH_SCORE", "90"))
+if not 75 <= FUZZY_MIN_SCORE <= FUZZY_HIGH_SCORE <= 100:
+    raise ValueError("Medicine fuzzy scores must satisfy 75 <= minimum <= high <= 100.")
+
+FORM_ALIASES = {
+    "tablets": "tablet", "tablette": "tablet", "tabletten": "tablet",
+    "capsules": "capsule", "kapsel": "capsule", "kapseln": "capsule",
+    "sirup": "syrup", "injections": "injection",
+}
+FORMS = {"tablet", "capsule", "syrup", "suspension", "injection", "cream", "ointment", "drops"}
+STRENGTH = re.compile(r"\b(\d+(?:\.\d+)?)\s*(mcg|mg|ml|iu|g|%)(?![a-z0-9])")
 
 
 def normalize_name(name: str) -> str:
+    name = unicodedata.normalize("NFKC", name).casefold()
+    name = re.sub(r"(?<=[a-z])(?=\d)", " ", name)
+    name = re.sub(r"(?<=\d)(?=(?:mcg|mg|ml|iu|g)\b)", " ", name)
+    name = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", name)
+    cleaned = "".join(c if c.isalnum() or unicodedata.category(c).startswith("M") or c in ".%" else " " for c in name)
+    return " ".join(cleaned.split())
 
-    name = name.casefold()
 
-    name = re.sub(
-        r"(?<=\d)\s*(mcg|mg|ml|iu|g)\b",
-        r" \1",
-        name
+def _canonical(name):
+    return " ".join(FORM_ALIASES.get(token, token) for token in normalize_name(name).split())
+
+
+def _identity(name):
+    return " ".join(
+        token for token in STRENGTH.sub(" ", _canonical(name)).split()
+        if token not in FORMS and token not in {"demo", "simulated"} and not token.isdigit()
     )
 
-    return re.sub(
-        r"[^a-z0-9]+",
-        " ",
-        name
-    ).strip()
 
-
-def _candidate(product, method):
+def _candidate(product, method, score=None):
+    source = product.get("prescription_source")
     return {
         "product_id": product["product_id"],
         "product_name": product["product_name"],
-        "match_method": method
+        "match_method": method,
+        "match_score": score,
+        "prescription_source": source,
+        "prescription_status": effective_prescription_status(product.get("prescription_status"), source),
+        "is_simulated_policy": source in SIMULATED_POLICY_SOURCES,
+        "stock_quantity": product.get("stock_quantity") if product.get("inventory_source") in {"REAL", "SIMULATED"} else None,
+        "match_confidence": ("HIGH" if score >= FUZZY_HIGH_SCORE else "MODERATE") if score is not None else None,
+        **{key: product.get(key) for key in (
+            "brand_name", "generic_name", "strength", "dosage_form", "package_size",
+            "price_inr", "active_ingredient",
+        )},
     }
 
 
 def _resolve_product(products, aliases, medicine_name):
+    query = _canonical(medicine_name)
+    requested_strengths = set(STRENGTH.findall(query))
+    unqualified_numbers = set(re.findall(r"\b\d+(?:\.\d+)?\b", STRENGTH.sub(" ", query)))
+    requested_forms = FORMS.intersection(query.split())
+    identity = _identity(query)
+    aliases_by_id = {}
+    for row in aliases:
+        alias = dict(row)
+        if alias.get("alias_type") in (None, "VERIFIED", "BRAND", "GENERIC", "DEMO_BRAND"):
+            aliases_by_id.setdefault(alias["product_id"], []).append(alias["alias"])
 
-    query = normalize_name(medicine_name)
-    query_tokens = set(query.split())
-
-    normalized_products = [
-        (p, normalize_name(p["product_name"]))
-        for p in products
-    ]
-        # Extract strength and dosage-form constraints from the query.
-    strength_match = re.search(
-        r"\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|%|iu)\b",
-        query
-    )
-
-    requested_strength = (
-        normalize_name(strength_match.group())
-        if strength_match else None
-    )
-
-    dosage_forms = {
-        "tablet", "tablets", "tablette", "tabletten",
-        "capsule", "capsules", "kapsel", "kapseln",
-        "syrup", "sirup", "suspension",
-        "injection", "cream",
-        "ointment", "drops"
-    }
-
-    form_aliases = {
-        "tablets": "tablet",
-        "tablette": "tablet",
-        "tabletten": "tablet",
-        "capsules": "capsule",
-        "kapsel": "capsule",
-        "kapseln": "capsule",
-        "sirup": "syrup"
-    }
-
-    requested_forms = {
-        form_aliases.get(token, token)
-        for token in query_tokens
-        if token in dosage_forms
-    }
-
-    constrained_products = []
-
-    for product, name in normalized_products:
-
-        product_tokens = set(name.split())
-
-        # Check medicine strength when specified
-        if requested_strength:
-
-            product_strengths = re.findall(
-                r"\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|%|iu)\b",
-                name
-            )
-
-            normalized_strengths = {
-                normalize_name(s)
-                for s in product_strengths
-            }
-
-            if requested_strength not in normalized_strengths:
-                continue
-
-        # Check dosage form independently of strength
-        product_forms = {
-            form_aliases.get(token, token)
-            for token in product_tokens
-            if token in dosage_forms
-        }
-
-        if requested_forms and not requested_forms.intersection(product_forms):
+    ranked = {}
+    fuzzy = []
+    for row in products:
+        product = dict(row)
+        name = product["product_name"]
+        canonical = _canonical(name)
+        strengths = set(STRENGTH.findall(_canonical(product.get("strength") or name)))
+        forms = FORMS.intersection(_canonical(product.get("dosage_form") or name).split())
+        if requested_strengths and not requested_strengths.issubset(strengths):
+            continue
+        if unqualified_numbers and unqualified_numbers != {value for value, _ in strengths}:
+            continue
+        if requested_forms and not requested_forms.issubset(forms):
             continue
 
-        constrained_products.append((product, name))
-
-    if requested_strength or requested_forms:
-        normalized_products = constrained_products
-
-    # 1. Exact product-name matching
-    exact = [
-        p for p, name in normalized_products
-        if name == query
-    ]
-
-    if len(exact) == 1:
-        return exact[0], "EXACT", []
-
-    if len(exact) > 1:
-        return None, None, [
-            _candidate(p, "EXACT") for p in exact[:MAX_CANDIDATES]
-        ]
-
-
-    # Exact matching after normalizing dosage-form aliases.
-
-    def canonical_name(value):
-
-        return " ".join(
-            form_aliases.get(token, token)
-            for token in value.split()
-        )
-
-    canonical_query = canonical_name(query)
-
-    canonical_matches = [
-        product
-        for product, name in normalized_products
-        if canonical_name(name) == canonical_query
-    ]
-
-    if len(canonical_matches) == 1:
-
-        return canonical_matches[0], "NORMALIZED", []
-
-    if len(canonical_matches) > 1:
-
-        return None, None, [
-            _candidate(product, "NORMALIZED")
-            for product in canonical_matches[:MAX_CANDIDATES]
-        ]
-
-    # 2. Specific product matching using all supplied tokens
-    # Strength and dosage-form tokens must match.
-    # 2. Partial matching with normalized dosage forms
-
-    partial = []
-
-    normalized_query_tokens = {
-        form_aliases.get(token, token)
-        for token in query_tokens
-    }
-
-    for product, name in normalized_products:
-
-        product_tokens = {
-            form_aliases.get(token, token)
-            for token in name.split()
-        }
-
-        if (
-            normalized_query_tokens
-            and normalized_query_tokens.issubset(product_tokens)
+        verified = aliases_by_id.get(product["product_id"], [])
+        fields = [product.get("brand_name"), product.get("generic_name")]
+        ingredient = product.get("active_ingredient")
+        identities = {_identity(value) for value in [name, *verified, *fields, ingredient] if value}
+        if name.casefold() == medicine_name.strip().casefold():
+            method = "EXACT"
+        elif canonical == query:
+            method = "NORMALIZED"
+        elif identity and any(_identity(alias) == identity for alias in verified):
+            method = "ALIAS"
+        elif identity and any(_identity(field) == identity for field in fields if field):
+            method = "CATALOGUE_NAME"
+        elif identity and any(
+            set(identity.split()).issubset(candidate.split())
+            or (len(identity) >= 4 and candidate.startswith(identity))
+            for candidate in identities
         ):
-            partial.append(product)
-
-    if len(partial) == 1:
-        return partial[0], "PARTIAL", []
-
-    if len(partial) > 1:
-        return None, None, [
-            _candidate(p, "PARTIAL") for p in partial[:MAX_CANDIDATES]
-        ]
-
-    # 3. Exact alias matching
-    # 3. Exact alias matching with product constraints
-
-    alias_matches = {}
-
-    eligible_products = {
-        product["product_id"]: product
-        for product, _ in normalized_products
-    }
-
-    for alias in aliases:
-
-        pid = alias["product_id"]
-
-        if pid not in eligible_products:
+            method = "PARTIAL"
+        else:
+            comparison = [candidate for candidate in identities if len(candidate) >= 5]
+            if len(identity) >= 5 and comparison:
+                score = round(max(rapid_ratio(identity, candidate) if rapid_ratio else
+                                  100 * SequenceMatcher(None, identity, candidate, autojunk=False).ratio()
+                                  for candidate in comparison))
+                if score >= FUZZY_MIN_SCORE:
+                    fuzzy.append(_candidate(product, "FUZZY", score))
             continue
+        ranked.setdefault(method, []).append(product)
 
-        if normalize_name(alias["alias"]) == query:
+    for method in ("EXACT", "NORMALIZED", "ALIAS", "CATALOGUE_NAME", "PARTIAL"):
+        matches = ranked.get(method, [])
+        if len(matches) == 1 and not unqualified_numbers:
+            return matches[0], method, []
+        if matches:
+            return None, None, [_candidate(product, method) for product in matches[:MAX_CANDIDATES]]
 
-            alias_matches[pid] = eligible_products[pid]
-
-    if len(alias_matches) == 1:
-
-        product = next(iter(alias_matches.values()))
-
-        return product, "ALIAS", []
-
-    if len(alias_matches) > 1:
-
-        return None, None, [
-            _candidate(product, "ALIAS")
-            for product in list(
-                alias_matches.values()
-            )[:MAX_CANDIDATES]
-        ]
-        # 4. No verified medicine identity match.
-    # Similar spelling does not establish medicine equivalence.
-    return None, None, []
+    fuzzy.sort(key=lambda candidate: (-candidate["match_score"], candidate["product_id"]))
+    return None, None, fuzzy[:MAX_CANDIDATES]
 
 
-def check_inventory(medicine_name: str, quantity: int):
+def _query_catalogue(medicine_name: str, quantity: int | None):
 
     if not medicine_name or not medicine_name.strip():
         raise ValueError("Medicine name cannot be empty.")
 
-    if quantity <= 0:
+    if quantity is not None and quantity <= 0:
         raise ValueError("Quantity must be greater than zero.")
 
     conn = sqlite3.connect(DB_PATH)
@@ -243,16 +151,21 @@ def check_inventory(medicine_name: str, quantity: int):
     try:
         cursor = conn.cursor()
 
-        cursor.execute("""
+        saleable_stock = available_stock_expression(conn)
+        cursor.execute(f"""
             SELECT
                 m.product_id,
-                m.product_name,
-                i.stock_quantity,
+                m.product_name, m.brand_name, m.generic_name, m.active_ingredient, m.strength, m.dosage_form,
+                m.package_size, m.price_inr, p.verification_source AS prescription_source,
+                COALESCE(p.prescription_required, 'UNKNOWN') AS prescription_status,
+                {saleable_stock} AS stock_quantity,
                 COALESCE(i.inventory_source, 'UNKNOWN') AS inventory_source
             FROM medicines m
             LEFT JOIN inventory i
                 ON m.product_id = i.product_id
+            LEFT JOIN prescription_policies p ON p.product_id = m.product_id
             WHERE m.is_active = 1
+            ORDER BY m.product_id
         """)
 
         products = cursor.fetchall()
@@ -260,7 +173,7 @@ def check_inventory(medicine_name: str, quantity: int):
         cursor.execute("""
             SELECT
                 a.product_id,
-                a.alias
+                a.alias, a.alias_type
             FROM medicine_aliases a
             JOIN medicines m ON m.product_id = a.product_id
             WHERE m.is_active = 1
@@ -271,6 +184,11 @@ def check_inventory(medicine_name: str, quantity: int):
         medicine, match_method, candidates = _resolve_product(
             products, aliases, medicine_name
         )
+
+        if quantity is None:
+            choices = [_candidate(medicine, match_method)] if medicine else candidates
+            return {"status": "MATCHED" if medicine else ("CANDIDATES" if choices else "NOT_FOUND"),
+                    "candidates": choices}
 
         if medicine is None:
 
@@ -284,8 +202,7 @@ def check_inventory(medicine_name: str, quantity: int):
                 "inventory_source": "UNKNOWN",
                 "status": status,
                 "message": (
-                    "Multiple possible medicines found. "
-                    "Please specify the strength and dosage form."
+                    "Please confirm the exact catalogue product."
                     if candidates
                     else "Medicine not found in catalog."
                 ),
@@ -353,6 +270,14 @@ def check_inventory(medicine_name: str, quantity: int):
         conn.close()
 
 
+def check_inventory(medicine_name: str, quantity: int):
+    return _query_catalogue(medicine_name, quantity)
+
+
+def lookup_medicine(medicine_name: str):
+    return _query_catalogue(medicine_name, None)
+
+
 def check_inventory_by_product_id(product_id: int, quantity: int):
 
     if product_id <= 0:
@@ -367,11 +292,12 @@ def check_inventory_by_product_id(product_id: int, quantity: int):
     try:
         cursor = conn.cursor()
 
-        cursor.execute("""
+        saleable_stock = available_stock_expression(conn)
+        cursor.execute(f"""
             SELECT
                 m.product_id,
                 m.product_name,
-                i.stock_quantity,
+                {saleable_stock} AS stock_quantity,
                 COALESCE(i.inventory_source, 'UNKNOWN') AS inventory_source
             FROM medicines m
             LEFT JOIN inventory i
@@ -444,3 +370,17 @@ def check_inventory_by_product_id(product_id: int, quantity: int):
 
     finally:
         conn.close()
+
+def catalogue_prompt_terms():
+    """Return a small, bounded glossary from active catalogue records."""
+    from contextlib import closing
+
+    try:
+        with closing(sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            return [row[0] for row in conn.execute("""
+                SELECT DISTINCT TRIM(generic_name) FROM medicines
+                WHERE is_active = 1 AND LENGTH(TRIM(generic_name)) BETWEEN 3 AND 30
+                ORDER BY TRIM(generic_name) COLLATE NOCASE LIMIT 8
+            """) if row[0].replace(" ", "").replace("-", "").isalpha()]
+    except sqlite3.Error:
+        return []

@@ -206,6 +206,35 @@ def init_db():
             ADD COLUMN role TEXT NOT NULL DEFAULT 'CUSTOMER'
         """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS staff_registrations (
+            customer_id TEXT PRIMARY KEY REFERENCES customers(customer_id),
+            username TEXT UNIQUE COLLATE NOCASE,
+            licence_number TEXT UNIQUE COLLATE NOCASE,
+            qualification TEXT,
+            status TEXT NOT NULL CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED', 'DEACTIVATED')),
+            reviewed_by TEXT REFERENCES customers(customer_id),
+            reviewed_at TEXT
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS admin_invitations (
+            token_hash TEXT PRIMARY KEY,
+            email TEXT NOT NULL,
+            created_by TEXT NOT NULL REFERENCES customers(customer_id),
+            expires_at TEXT NOT NULL,
+            used_at TEXT
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS staff_sessions (
+            token_hash TEXT PRIMARY KEY,
+            customer_id TEXT NOT NULL REFERENCES customers(customer_id),
+            expires_at TEXT NOT NULL
+        )
+    """)
+
     # Initialize the non-login order management identity.
     cursor.execute("""
         INSERT INTO customers (
@@ -278,6 +307,7 @@ def init_db():
         "country": "TEXT DEFAULT 'IN'",
         "is_active": "INTEGER NOT NULL DEFAULT 1",
         "price_source": "TEXT DEFAULT 'UNVERIFIED'",
+        "price_inr": "REAL",
         "price_verified_at": "TIMESTAMP"
     }
 
@@ -391,6 +421,27 @@ def init_db():
         cart_id INTEGER PRIMARY KEY REFERENCES carts(cart_id), customer_id TEXT NOT NULL REFERENCES customers(customer_id), address TEXT NOT NULL)""")
     if "delivery_address" not in {row[1] for row in cursor.execute("PRAGMA table_info(orders)")}:
         cursor.execute("ALTER TABLE orders ADD COLUMN delivery_address TEXT")
+    from app.services.recovery_service import initialize_recovery
+    from app.services.managed_backup_service import initialize_managed_backups
+    from app.services.agent_trace_service import initialize_agent_traces
+    from app.services.inventory_batch_service import initialize_batches
+    from app.services.notification_service import initialize_notification_inbox
+    from app.services.stock_alert_service import initialize_stock_alerts
+
+    initialize_recovery(conn)
+    initialize_managed_backups(conn)
+    initialize_agent_traces(conn)
+    initialize_batches(conn)
+    initialize_notification_inbox(conn)
+    initialize_stock_alerts(conn)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS restocking_control (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+            changed_by TEXT NOT NULL REFERENCES customers(customer_id),
+            changed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
     conn.commit()
 
     conn.close()

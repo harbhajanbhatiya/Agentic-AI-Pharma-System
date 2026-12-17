@@ -195,3 +195,92 @@ def get_admin_dashboard():
                 dict(row) for row in stock_alerts
             ]
         }
+
+def operational_analytics(start, end, order_status, category, inventory_state, agent_status, worker_status):
+    from app.services.inventory_batch_service import available_stock_expression
+    from app.services.worker_health_service import worker_health
+
+    period = (start, start, end, end)
+    with closing(get_connection()) as conn:
+        conn.execute("BEGIN")
+        def scalar(sql, params=()):
+            return conn.execute(sql, params).fetchone()[0]
+
+        def grouped(sql, params=()):
+            return dict(conn.execute(sql, params).fetchall())
+
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
+        stock = available_stock_expression(conn)
+        inventory = grouped(f"""
+            WITH levels AS (
+                SELECT CASE
+                    WHEN i.inventory_source NOT IN ('REAL', 'SIMULATED') OR i.inventory_source IS NULL
+                      OR ({stock}) IS NULL THEN 'UNKNOWN'
+                    WHEN ({stock}) = 0 THEN 'OUT_OF_STOCK'
+                    WHEN ({stock}) <= ? THEN 'LOW_STOCK'
+                    ELSE 'AVAILABLE'
+                END AS stock_state, COALESCE(i.inventory_source, 'UNKNOWN') AS source
+                FROM medicines m LEFT JOIN inventory i USING(product_id)
+                WHERE m.is_active = 1 AND (? IS NULL OR m.category = ? COLLATE NOCASE)
+            )
+            SELECT source || '_' || stock_state, COUNT(*) FROM levels
+            WHERE (? IS NULL OR stock_state = ?) GROUP BY source, stock_state
+        """, (LOW_STOCK_THRESHOLD, category, category, inventory_state, inventory_state))
+        orders = grouped("""
+            SELECT order_status, COUNT(*) FROM orders
+            WHERE (? IS NULL OR date(created_at) >= ?) AND (? IS NULL OR date(created_at) <= ?)
+              AND (? IS NULL OR order_status = ?)
+            GROUP BY order_status
+        """, (*period, order_status, order_status))
+        prescriptions = grouped("""
+            SELECT verification_status, COUNT(*) FROM prescription_submissions
+            WHERE (? IS NULL OR date(submitted_at) >= ?) AND (? IS NULL OR date(submitted_at) <= ?)
+            GROUP BY verification_status
+        """, period)
+        payments = scalar("""
+            SELECT COALESCE(SUM(p.amount), 0) FROM payment_transactions p JOIN orders o USING(order_id)
+            WHERE p.payment_status = 'SUCCESS' AND p.currency = 'INR'
+              AND (? IS NULL OR date(p.created_at) >= ?) AND (? IS NULL OR date(p.created_at) <= ?)
+              AND (? IS NULL OR o.order_status = ?)
+        """, (*period, order_status, order_status))
+        agent_executions = grouped("""
+            SELECT status, COUNT(*) FROM agent_activity
+            WHERE (? IS NULL OR date(created_at) >= ?) AND (? IS NULL OR date(created_at) <= ?)
+              AND (? IS NULL OR status = ?) GROUP BY status
+        """, (*period, agent_status, agent_status)) if "agent_activity" in tables else {}
+        restocking = grouped("""
+            SELECT status, COUNT(*) FROM restock_proposals
+            WHERE (? IS NULL OR date(created_at) >= ?) AND (? IS NULL OR date(created_at) <= ?)
+            GROUP BY status
+        """, period) if "restock_proposals" in tables else {}
+        forecasts = grouped("""
+            SELECT forecast_status, COUNT(*) FROM inventory_forecasts GROUP BY forecast_status
+        """) if "inventory_forecasts" in tables else {}
+        recovery = grouped("""
+            SELECT status, COUNT(*) FROM recovery_jobs
+            WHERE (? IS NULL OR date(created_at, 'unixepoch') >= ?)
+              AND (? IS NULL OR date(created_at, 'unixepoch') <= ?) GROUP BY status
+        """, period)
+        workers = [worker for worker in worker_health() if worker_status is None or (
+            worker["running"] == (worker_status == "running")
+        )]
+        return {
+            "current_customers": scalar("SELECT COUNT(*) FROM customers WHERE role = 'CUSTOMER'"),
+            "current_approved_pharmacists": scalar("""
+                SELECT COUNT(*) FROM customers c LEFT JOIN staff_registrations s USING(customer_id)
+                WHERE c.role = 'PHARMACIST' AND COALESCE(s.status, 'APPROVED') = 'APPROVED'
+            """),
+            "current_catalogue_inventory": inventory,
+            "current_expiring_batches_30d": scalar("""
+                SELECT COUNT(*) FROM inventory_batches WHERE quantity > 0 AND status = 'ACTIVE'
+                  AND expiry_date > date('now') AND expiry_date <= date('now', '+30 days')
+            """),
+            "orders": orders,
+            "prescriptions": prescriptions,
+            "razorpay_test_success_paise": payments,
+            "agent_executions": agent_executions,
+            "recovery": recovery,
+            "restocking_proposals": restocking,
+            "current_forecasts": forecasts,
+            "workers": workers,
+        }

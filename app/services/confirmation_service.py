@@ -2,7 +2,7 @@ import math
 from time import time
 
 
-CONFIRMATION_TTL_SECONDS = 300
+from app.config import CONFIRMATION_TTL_SECONDS
 
 
 EXPIRING_STAGES = frozenset({

@@ -1,4 +1,11 @@
+from app.config import SESSION_MAX_AGE_SECONDS
+from datetime import date
+from app.services.inventory_batch_service import available_stock_expression, is_batch_managed
+from app.workers.recovery_worker import recovery_worker_health, start_recovery_worker, stop_recovery_worker
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from pathlib import Path
 import uuid
@@ -45,6 +52,7 @@ import os
 from starlette.middleware.sessions import SessionMiddleware
 from app.schemas.customer import CustomerLogin
 from app.services.auth_service import authenticate_customer, get_customer_role
+from app.staff import require_staff, revoke_staff_session, router as staff_router, start_staff_session
 from fastapi.responses import RedirectResponse
 from app.database.db import get_connection
 from app.services.checkout_validation_service import validate_checkout
@@ -212,11 +220,34 @@ app = FastAPI(
     version="1.0.0"
 )
 
+@app.exception_handler(RequestValidationError)
+async def protect_staff_validation_input(request: Request, error: RequestValidationError):
+    if request.url.path.startswith(("/admin/", "/pharmacist/")) or request.url.path == "/auth/login":
+        return JSONResponse(status_code=422, content={"detail": [
+            {"loc": item["loc"], "msg": item["msg"], "type": item["type"]}
+            for item in error.errors()
+        ]})
+    return await request_validation_exception_handler(request, error)
+
+
+@app.middleware("http")
+async def reject_cross_origin_writes(request: Request, call_next):
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        origin = request.headers.get("origin")
+        expected_origin = f"{request.url.scheme}://{request.url.netloc}"
+        if request.headers.get("sec-fetch-site") == "cross-site" or (
+            origin is not None and origin != expected_origin
+        ):
+            return JSONResponse({"detail": "Cross-origin request denied."}, status_code=403)
+    return await call_next(request)
+
+
 app.add_middleware(
     SessionMiddleware,
     secret_key=os.environ["SESSION_SECRET"],
     same_site="lax",
-    https_only=False  #False for local development; set to True in production with HTTPS
+    max_age=SESSION_MAX_AGE_SECONDS,
+    https_only=os.getenv("SESSION_HTTPS_ONLY", "false").lower() == "true"
 )
 
 
@@ -278,24 +309,8 @@ PRESCRIPTION_STORAGE.mkdir(parents=True, exist_ok=True)
 MAX_PRESCRIPTION_SIZE = 5 * 1024 * 1024
 
 def require_pharmacist(request: Request):
+    return require_staff(request, "PHARMACIST")
 
-    customer_id = request.session.get("customer_id")
-
-    if not customer_id:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required."
-        )
-
-    role = get_customer_role(customer_id)
-
-    if role != "PHARMACIST":
-        raise HTTPException(
-            status_code=403,
-            detail="Pharmacist authorization required."
-        )
-
-    return customer_id
 
 app.mount(
     "/static",
@@ -318,9 +333,11 @@ def startup():
     start_notification_worker()
     start_reminder_worker()
     start_inventory_worker()
+    start_recovery_worker()
 
 @app.on_event("shutdown")
 def shutdown_refund_worker():
+    stop_recovery_worker()
     stop_fulfillment_worker()
     stop_refund_worker()
     stop_order_management_worker()
@@ -412,17 +429,10 @@ def get_inventory():
 
     conn = get_connection()
 
-    inventory = conn.execute("""
-        SELECT
-            medicines.product_id,
-            medicines.product_name,
-            inventory.stock_quantity,
-            inventory.updated_at
-
-        FROM medicines
-
-        LEFT JOIN inventory
-        ON medicines.product_id = inventory.product_id
+    saleable_stock = available_stock_expression(conn)
+    inventory = conn.execute(f"""
+        SELECT m.product_id, m.product_name, {saleable_stock} AS stock_quantity, i.updated_at
+        FROM medicines m LEFT JOIN inventory i USING (product_id)
     """).fetchall()
 
     conn.close()
@@ -442,8 +452,10 @@ class InventoryUpdate(BaseModel):
 @app.put("/inventory/{product_id}")
 def update_inventory(
     product_id: int,
-    request: InventoryUpdate
+    request: InventoryUpdate,
+    http_request: Request
 ):
+    require_admin(http_request)
 
     conn = get_connection()
 
@@ -460,6 +472,10 @@ def update_inventory(
             status_code=404,
             detail="Medicine not found"
         )
+
+    if is_batch_managed(conn, product_id):
+        conn.close()
+        raise HTTPException(409, "Update inventory through the batch register for this product.")
 
     conn.execute("""
         UPDATE inventory
@@ -488,7 +504,8 @@ def update_inventory(
 # ==========================================
 
 @app.get("/customers/{patient_id}/history")
-def customer_history(patient_id: str):
+def customer_history(patient_id: str, request: Request):
+    require_admin(request)
 
     conn = get_connection()
 
@@ -515,7 +532,8 @@ def customer_history(patient_id: str):
 # ==========================================
 
 @app.get("/customers")
-def get_customers():
+def get_customers(request: Request):
+    require_admin(request)
 
     conn = get_connection()
 
@@ -1933,10 +1951,17 @@ def customer_login(data: CustomerLogin, request: Request):
             detail="Invalid email or password."
         )
 
-    request.session.clear()
-    request.session["customer_id"] = customer["customer_id"]
-    request.session["role"] = customer["role"]
-    request.session["conversation_session_id"] = create_conversation_session()
+    if get_customer_role(customer["customer_id"]) != customer["role"]:
+        raise HTTPException(403, "This registration is awaiting approval or has been disabled.")
+
+    if customer["role"] in {"ADMIN", "PHARMACIST"}:
+        start_staff_session(request, customer)
+    else:
+        revoke_staff_session(request)
+        request.session.clear()
+        request.session["customer_id"] = customer["customer_id"]
+        request.session["role"] = customer["role"]
+        request.session["conversation_session_id"] = create_conversation_session()
 
     return {
         "message": "Login successful",
@@ -1946,6 +1971,7 @@ def customer_login(data: CustomerLogin, request: Request):
 
 @app.post("/auth/logout")
 def customer_logout(request: Request):
+    revoke_staff_session(request)
     request.session.clear()
 
     return {
@@ -1987,6 +2013,7 @@ def user_dashboard(request: Request):
             status_code=303
         )
 
+    conn = get_connection()
     try:
         cursor = conn.cursor()
 
@@ -2017,6 +2044,9 @@ def user_dashboard(request: Request):
 
 @app.get("/auth/me")
 def get_current_customer(request: Request):
+    role = request.session.get("role")
+    if role in {"ADMIN", "PHARMACIST"}:
+        require_staff(request, role)
     customer_id = request.session.get("customer_id")
 
     if not customer_id:
@@ -2729,6 +2759,18 @@ def get_customer_chat_history(
 
 
 
+@app.post("/api/chat/reset", status_code=204)
+def reset_customer_chat(
+    channel: ConversationChannel = "chat",
+    session_id: str = Depends(require_conversation_session),
+    customer_id: str = Depends(require_tracking_customer),
+):
+    from app.agents.chat_agent import reset_chat_thread
+
+    reset_chat_thread(customer_id, get_conversation_id(customer_id, session_id, channel))
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/chat", response_model=ChatResponse)
 def chat_with_agent(
     data: ChatRequest,
@@ -2828,13 +2870,9 @@ async def transcribe_voice(
 
     except Exception:
 
-        import traceback
+        import logging
 
-        print("\n===== WHISPER TRANSCRIPTION ERROR =====")
-
-        traceback.print_exc()
-
-        print("=======================================\n")
+        logging.getLogger(__name__).warning("Voice transcription failed")
 
         raise HTTPException(
             status_code=422,
@@ -2857,7 +2895,7 @@ def pharmacist_dashboard(request: Request):
 
     if not customer_id:
         return RedirectResponse(
-            url="/user/login",
+            url="/pharmacist/login",
             status_code=303
         )
 
@@ -2906,6 +2944,24 @@ def pharmacist_prescriptions(
             status_code=400,
             detail=str(error)
         )
+
+
+@app.post("/pharmacist/prescriptions/{submission_id}/ocr")
+def pharmacist_prescription_ocr(submission_id: int, _: str = Depends(require_pharmacist)):
+    from app.services.prescription_ocr_service import extract_prescription_text
+
+    try:
+        path, media_type = get_prescription_document(submission_id)
+        result = extract_prescription_text(path, media_type)
+    except FileNotFoundError as error:
+        raise HTTPException(404, "Prescription document not found.") from error
+    except PermissionError as error:
+        raise HTTPException(403, "Document access denied.") from error
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(503, str(error)) from error
+    return JSONResponse(result, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
 @app.get("/pharmacist/prescriptions/{submission_id}/document")
@@ -2960,26 +3016,7 @@ def pharmacist_prescription_document(
 # ==========================================
 
 def require_admin(request: Request):
-
-    customer_id = request.session.get("customer_id")
-
-    if not customer_id:
-
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required."
-        )
-
-    role = get_customer_role(customer_id)
-
-    if role != "ADMIN":
-
-        raise HTTPException(
-            status_code=403,
-            detail="Administrator authorization required."
-        )
-
-    return customer_id
+    return require_staff(request, "ADMIN")
 
 
 @app.get("/admin/dashboard", response_class=HTMLResponse)
@@ -2988,7 +3025,7 @@ def admin_dashboard(request: Request):
     if not request.session.get("customer_id"):
 
         return RedirectResponse(
-            url="/user/login",
+            url="/admin/login",
             status_code=303
         )
 
@@ -3755,3 +3792,199 @@ def dismiss_customer_refill_reminder(
     return {
         "message": "Reminder dismissed successfully."
     }
+
+app.router.routes.extend(staff_router.routes)
+
+
+@app.get("/admin/api/recovery")
+def admin_recovery_overview(_: str = Depends(require_admin)):
+    from app.services.recovery_service import recovery_overview
+
+    return {**recovery_overview(), "worker": recovery_worker_health()}
+
+
+@app.get("/admin/api/recovery/{job_id}/history")
+def admin_recovery_history(job_id: int, _: str = Depends(require_admin)):
+    from app.services.recovery_service import job_history
+
+    return {"events": job_history(job_id)}
+
+
+@app.post("/admin/api/recovery/{job_id}/{action}")
+def admin_recovery_action(
+    job_id: int,
+    action: Literal["retry", "cancel", "acknowledge"],
+    _: str = Depends(require_admin),
+):
+    from app.services.recovery_service import update_job
+
+    if not update_job(job_id, action):
+        raise HTTPException(409, "This recovery action is unavailable in the current state.")
+    return {"message": "Recovery job updated."}
+
+
+class RestockControl(BaseModel):
+    enabled: bool
+
+
+@app.get("/admin/api/restocking-diagnostics")
+def admin_restocking_diagnostics(after: int = 0, _: str = Depends(require_admin)):
+    from app.services.restocking_service import restocking_diagnostics
+
+    return restocking_diagnostics(after=after)
+
+
+@app.put("/admin/api/restocking-control")
+def admin_restocking_control(data: RestockControl, admin_id: str = Depends(require_admin)):
+    from app.services.restocking_service import set_automatic_restocking
+
+    try:
+        return set_automatic_restocking(admin_id, data.enabled)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+
+
+@app.get("/admin/api/backups")
+def admin_backup_history(_: str = Depends(require_admin)):
+    from app.services.managed_backup_service import list_backups
+
+    return {"backups": list_backups()}
+
+
+@app.post("/admin/api/backups", status_code=201)
+def admin_create_backup(admin_id: str = Depends(require_admin)):
+    from app.services.managed_backup_service import create_backup
+
+    try:
+        return create_backup(admin_id)
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as error:
+        raise HTTPException(503, "Could not create a verified database backup.") from error
+
+@app.get("/admin/api/worker-health")
+def admin_worker_health(_: str = Depends(require_admin)):
+    from app.services.worker_health_service import worker_health
+
+    return {"workers": worker_health()}
+
+@app.get("/admin/api/agent-traces")
+def admin_agent_traces(correlation_id: uuid.UUID | None = None, _: str = Depends(require_admin)):
+    from app.services.agent_trace_service import agent_traces
+
+    return {"spans": agent_traces(str(correlation_id) if correlation_id else None)}
+
+class InventoryBatchInput(BaseModel):
+    batch_number: str = Field(min_length=1, max_length=80)
+    expiry_date: date
+    manufactured_on: date | None = None
+    received_on: date
+    supplier_reference: str | None = Field(default=None, max_length=120)
+    quantity: int = Field(gt=0, le=1_000_000)
+
+
+class InventoryBatchReceipt(BaseModel):
+    batches: list[InventoryBatchInput] = Field(min_length=1, max_length=100)
+
+
+@app.get("/admin/api/inventory/{product_id}/batches")
+def admin_inventory_batches(
+    product_id: int, alert_days: int = 30, _: str = Depends(require_admin),
+):
+    from app.services.inventory_batch_service import list_batches
+
+    if alert_days not in {30, 60, 90}:
+        raise HTTPException(422, "Choose 30, 60, or 90 days.")
+    return {"batches": list_batches(product_id, alert_days)}
+
+
+@app.post("/admin/api/inventory/{product_id}/batches", status_code=201)
+def admin_receive_batches(product_id: int, data: InventoryBatchReceipt, admin: str = Depends(require_admin)):
+    from app.services.inventory_batch_service import receive_batches
+
+    try:
+        receive_batches(product_id, data.batches, admin)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except sqlite3.IntegrityError as error:
+        raise HTTPException(409, "Batch number is already registered or the batch is invalid.") from error
+    return {"message": "Batch inventory recorded."}
+
+
+@app.post("/admin/api/batches/{batch_id}/quarantine")
+def admin_quarantine_batch(batch_id: int, admin: str = Depends(require_admin)):
+    from app.services.inventory_batch_service import quarantine_batch
+
+    if not quarantine_batch(batch_id, admin):
+        raise HTTPException(409, "This batch is unavailable or already quarantined.")
+    return {"message": "Batch quarantined."}
+
+
+@app.get("/admin/api/batches/{batch_id}/movements")
+def admin_batch_movements(batch_id: int, _: str = Depends(require_admin)):
+    from app.services.inventory_batch_service import batch_movements
+
+    return {"movements": batch_movements(batch_id)}
+
+@app.get("/user/api/notifications")
+def user_notifications(before: int | None = None, customer_id: str = Depends(require_tracking_customer)):
+    from app.services.notification_service import notification_inbox
+
+    return JSONResponse(notification_inbox(customer_id, before), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/user/api/notifications/read")
+def user_mark_notifications_read(
+    notification_id: int | None = None, customer_id: str = Depends(require_tracking_customer),
+):
+    from app.services.notification_service import mark_inbox_read
+
+    if not mark_inbox_read(customer_id, notification_id):
+        raise HTTPException(404, "Notification not found.")
+    return {"message": "Notifications marked read."}
+
+@app.get("/user/api/stock-alerts")
+def user_stock_alerts(customer_id: str = Depends(require_tracking_customer)):
+    from app.services.stock_alert_service import list_alerts
+
+    return JSONResponse({"alerts": list_alerts(customer_id)}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/user/api/stock-alerts/{product_id}", status_code=201)
+def user_subscribe_to_stock(product_id: int, customer_id: str = Depends(require_tracking_customer)):
+    from app.services.stock_alert_service import subscribe
+
+    try:
+        subscribe(customer_id, product_id)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+    return {"message": "Stock alert saved. Check your dashboard for updates."}
+
+
+@app.patch("/user/api/stock-alerts/{alert_id}/{action}")
+def user_update_stock_alert(
+    alert_id: int, action: Literal["read", "cancel"], customer_id: str = Depends(require_tracking_customer),
+):
+    from app.services.stock_alert_service import update_alert
+
+    if not update_alert(customer_id, alert_id, action):
+        raise HTTPException(404, "Stock alert not found.")
+    return {"message": "Stock alert updated."}
+
+@app.get("/admin/api/operations-analytics")
+def admin_operations_analytics(
+    start: date | None = None,
+    end: date | None = None,
+    order_status: str | None = None,
+    category: str | None = None,
+    inventory_state: Literal["AVAILABLE", "LOW_STOCK", "OUT_OF_STOCK", "UNKNOWN"] | None = None,
+    agent_status: Literal["SUCCESS", "FAILED", "SKIPPED", "REVIEW_REQUIRED"] | None = None,
+    worker_status: Literal["running", "stopped"] | None = None,
+    _: str = Depends(require_admin),
+):
+    from app.services.admin_service import operational_analytics
+
+    if start and end and start > end:
+        raise HTTPException(422, "Start date must be on or before the end date.")
+    return operational_analytics(
+        start.isoformat() if start else None, end.isoformat() if end else None,
+        order_status, category, inventory_state, agent_status, worker_status,
+    )

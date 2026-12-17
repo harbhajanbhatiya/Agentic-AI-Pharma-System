@@ -16,6 +16,7 @@ from app.services.checkout_validation_service import(
 )
 
 from app.agents.cart_agent import cart_agent
+from app.services.medicine_clarification_service import catalogue_product_page
 
 from langchain_core.messages import (
     HumanMessage,
@@ -321,6 +322,10 @@ class SupervisorAgent:
             # SAFE PENDING REQUEST REPLACEMENT
             # ============================================
 
+            if message.startswith("select-catalogue-product ") and previous_stage not in {"SELECT_PRODUCT", "SELECT_STRENGTH"}:
+                return {"response": "That selection has expired. Please use the latest catalogue options.",
+                        "intent": None, "stage": previous_stage, "action": None}
+
             if previous_stage in {"DELIVERY_SELECT", "DELIVERY_NEW", "DELIVERY_CONFIRM"}:
                 from app.services.conversational_delivery import advance_delivery
                 next_pending, response_text, action = advance_delivery(customer_id, previous_pending, message)
@@ -400,6 +405,12 @@ class SupervisorAgent:
                 message=message,
                 stage=previous_stage
             )
+
+            if message == "please specify a catalogue medicine":
+                return {
+                    "response": "Which medicine would you like? Please give the name and strength if known.",
+                    "intent": None, "stage": previous_stage, "action": None,
+                }
 
             normalized_message = re.sub(
                 r"\s+",
@@ -1117,7 +1128,11 @@ class SupervisorAgent:
                     "action": None
                 }
 
-            cart_result = cart_agent.process(
+            editing_pending_quantity = (
+                previous_stage in {"SELECT_QUANTITY", "SELECT_STRENGTH", "SELECT_PRODUCT", "CONFIRM_PRODUCT"}
+                and normalized_message.startswith("make it ")
+            )
+            cart_result = None if editing_pending_quantity else cart_agent.process(
                 message=cart_message,
                 customer_id=customer_id,
                 pending=previous_pending,
@@ -1177,8 +1192,7 @@ class SupervisorAgent:
                 }
 
                 if cart_result["changed"]:
-
-                    state_update["pending_order"] = None
+                    state_update["pending_order"] = cart_result.get("cart_context")
 
                 chat_graph.update_state(
                     config,
@@ -1189,7 +1203,7 @@ class SupervisorAgent:
                     "response": response_text,
                     "intent": None,
                     "stage": (
-                        None
+                        (cart_result.get("cart_context") or {}).get("stage")
                         if cart_result["changed"]
                         else previous_stage
                     ),
@@ -1210,11 +1224,16 @@ class SupervisorAgent:
                 httpx.TimeoutException,
                 ConnectionError,
                 ResponseError
-            ):
+            ) as failure:
 
-                logger.exception(
-                    "AI processing service unavailable"
-                )
+                from app.services.recovery_service import report_ollama_unavailable
+
+                try:
+                    if getattr(failure, "status_code", None) not in {400, 422}:
+                        report_ollama_unavailable()
+                except Exception as error:
+                    logger.warning("Could not record AI recovery job (%s)", type(error).__name__)
+                logger.warning("AI processing service unavailable")
 
                 response_text = (
                     "The AI processing service is "
@@ -1318,6 +1337,9 @@ class SupervisorAgent:
                         }
 
 
+            visible_candidates = catalogue_product_page(
+                pending.get("candidates", []), pending.get("candidate_page", 0)
+            ) if stage == "SELECT_PRODUCT" else pending.get("candidates", [])
             return {
                 "response": (
                     result.get("response")
@@ -1325,7 +1347,13 @@ class SupervisorAgent:
                 ),
                 "intent": intent.intent if intent else None,
                 "stage": stage,
-                "action": action
+                "action": action,
+                "candidates": [
+                    {**candidate, "select_command": (
+                        f"select-catalogue-product {candidate['product_id']} {pending['confirmation_created_at']}"
+                    )}
+                    for candidate in visible_candidates
+                ] if stage in {"SELECT_PRODUCT", "SELECT_STRENGTH"} and pending.get("confirmation_created_at") else [],
             }
 
 

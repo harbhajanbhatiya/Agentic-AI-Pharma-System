@@ -29,6 +29,18 @@
 </h2><p>Search medicines, chat with the assistant or track your orders.</p></div>
   <form class="big-search" id="heroSearch" role="search"><label for="heroQ" class="sr-only">Search medicines</label><input type="search" id="heroQ" placeholder="Search medicines, e.g. paracetamol" autocomplete="off"><button class="btn btn-primary" type="submit"><i class="fa-solid fa-magnifying-glass"></i> Search</button></form>
 </section>
+<section class="card" aria-labelledby="notifications-heading">
+  <div class="card-head">
+    <h2 id="notifications-heading">Notifications</h2>
+    <button class="btn btn-ghost btn-sm" type="button" id="notifications-read">Mark all read</button>
+  </div>
+  <p id="notifications-status" role="status"></p>
+  <ul id="notifications-list"></ul>
+  <h3>Stock alerts</h3>
+  <ul id="stock-alerts-list"></ul>
+  <button class="btn btn-ghost btn-sm" type="button" id="notifications-more" hidden>Older notifications</button>
+</section>
+<script src="/static/js/notification-inbox.js" defer></script>
 <div class="stat-grid" id="statGrid"></div>
 <h2>Quick actions</h2>
 <div class="quick-grid">
